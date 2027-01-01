@@ -1,9 +1,12 @@
 # the interface around the world: the toolbar across the top, the docks at the
 # sides and the panels in them, and what they leave of the window for the world
 
-use bctx: blit.context;
-use binp: blit.input;
-use blit.lib.blit;
+use blit.core.geom;
+use bid: blit.core.id;
+use blit.core.io;
+use blit.core.state;
+use blit.core.ui;
+use blit.widgets.dock;
 use cellar.app;
 use cellar.bounds;
 use cellar.format;
@@ -23,351 +26,375 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
-use std.types.option.opt;
 use std.types.size.usize;
-use std.types.string;
 use std.types.string.str;
 
-# draw the toolbar, the docks and the panels, and apply their controls; call
+# draw the toolbar, the docks and the panels, and apply their controls. call
 # at the interface's root, first in the frame. while Tab hides the interface
 # none of them is drawn and the world takes the whole window
 # ---
-# ui:  the interface, its frame begun
+# u:   the interface, its frame begun
 # sc:  what the panels draw from
-# ret: the world's port, what the toolbar and the docks leave of the window
-pub fun draw(ui: *bctx.Context, sc: *panel.Scene) render.Port {
-    if (sc.a.panel != 0) { toolbar.draw(ui, sc.l, sc.a, sc.s); }
-    val pt: render.Port = panel.docks(ui, sc.a);
-    panel.draw(ui, sc);
+# ret: the world's port in device pixels, what the toolbar and docks leave
+pub fun draw(u: *ui.Ui, sc: *panel.Scene) render.Port {
+    if (sc.a.panel != 0) { toolbar.draw(u, sc.l, sc.a, sc.s); }
+    val pt: render.Port = panel.docks(u, sc.a);
+    panel.draw(u, sc);
     ret pt;
 }
 
-# what the desk test draws
+# a desk driven through blit's normal frame and input path
+# ---
+# al:    the test allocator
+# s:     the simulation
+# a:     application state
+# shown: the world seen by the controls
+# p:     data paths
+# sk:    sketches for pattern previews
+# sc:    inputs to draw, pointing into this probe
+# u:     the interface
+# h:     window height in device pixels
+# pt:    the world's port last frame
 #[testing]
 rec Probe {
-    sc: panel.Scene;
-    p:  paths.Paths;
-    sk: sketch.Sketches;
-    pt: render.Port;
+    al:    allo.Allocator;
+    s:     sim.Sim;
+    a:     app.App;
+    shown: world.Shown;
+    p:     paths.Paths;
+    sk:    sketch.Sketches;
+    sc:    panel.Scene;
+    u:     ui.Ui;
+    h:     f32;
+    pt:    render.Port;
 }
 
+# a fresh ui for the same world and settings
+# ---
+# d:   the desk
+# ret: whether the interface and look were made
 #[testing]
-fun probe_ui(ui: *bctx.Context, user: ptr) {
-    val pr: *Probe = user::*Probe;
-    pr.pt = draw(ui, ?pr.sc);
+fun open_ui(d: *Probe) bool {
+    val made: err[allo.Error] = ui.init(?d.u, ?d.al);
+    if (sel made.err) { ret false; }
+    d.sc.l = look.apply(?d.u);
+    panel.restore(?d.u, ?d.a);
+    ret true;
 }
 
-# drop the central node from a kept layout of n bytes in place; ret its new
-# length
+# start a desk with the initial world and default settings
+# ---
+# d:   the desk to fill
+# h:   window height in device pixels
+# ret: whether setup succeeded
 #[testing]
-fun uncentred(doc: *u8, n: usize) usize {
-    val key: str   = "central = ";
-    var o:   usize = 0;
-    var i:   usize = 0;
-    for (i < n) {
+fun open(d: *Probe, h: f32) bool {
+    val made: err[allo.Error] = page.make(?d.al);
+    if (sel made.err) { ret false; }
+    val sm: err[allo.Error] = sim.init(?d.s, ?d.al);
+    if (sel sm.err) { ret false; }
+    app.init(?d.a);
+    val at: err[format.Error] = app.attach(?d.a, ?d.al);
+    if (sel at.err) { ret false; }
+    world.observe(?d.s, ?d.shown);
+    sketch.init(?d.sk, ?d.al, nil);
+    d.sc = panel.Scene{a: ?d.a, s: ?d.shown, p: ?d.p, sk: ?d.sk};
+    d.h  = h;
+    ret open_ui(d);
+}
+
+# release the desk
+# ---
+# d:   the desk
+# ret: whether blit freed its resources
+#[testing]
+fun close(d: *Probe) bool {
+    val freed: err[allo.Error] = ui.free(?d.u);
+    sketch.dnit(?d.sk);
+    app.dnit(?d.a);
+    sim.dnit(?d.s);
+    ret sel freed.ok;
+}
+
+# replace the interface to exercise restore against an empty store
+# ---
+# d:   the desk
+# ret: whether the old ui was freed and a new one made
+#[testing]
+fun restart(d: *Probe) bool {
+    val freed: err[allo.Error] = ui.free(?d.u);
+    if (sel freed.err) { ret false; }
+    ret open_ui(d);
+}
+
+# draw one frame
+# ---
+# d:  the desk
+# in: input for this frame
+#[testing]
+fun frame(d: *Probe, in: io.Input) {
+    in.time = d.u.time + 0.05;
+    ui.begin(?d.u, in, 1280.0, d.h);
+    d.pt = draw(?d.u, ?d.sc);
+    ui.end(?d.u);
+}
+
+# allow a dock pass, a page measurement and the resulting scroll to settle
+# ---
+# d: the desk
+#[testing]
+fun settle(d: *Probe) {
+    frame(d, io.Input{});
+    frame(d, io.Input{});
+    frame(d, io.Input{});
+}
+
+# check every claim, including the controls scrolled out of sight
+# ---
+# u:   the interface
+# ret: whether the frame balanced and all claims have distinct ids
+#[testing]
+fun distinct(u: *ui.Ui) bool {
+    if (u.open != 0 || u.store.oom) { ret false; }
+    var i: usize = 0;
+    for (i < u.claims.len) {
         var j: usize = 0;
-        for (key[j] != 0 && i + j < n && doc[i + j] == key[j]) { j = j + 1; }
-        if (key[j] == 0) {
-            for (i < n && doc[i] != '\n') { i = i + 1; }
-            i = i + 1;
-            cnt;
+        for (j < i) {
+            if (u.claims.data[i].id == u.claims.data[j].id) { ret false; }
+            j = j + 1;
         }
-        for (i < n && doc[i] != '\n') {
-            doc[o] = doc[i];
-            o      = o + 1;
-            i      = i + 1;
-        }
-        if (i < n) {
-            doc[o] = '\n';
-            o      = o + 1;
-            i      = i + 1;
-        }
+        i = i + 1;
     }
-    ret o;
+    ret true;
+}
+
+# find a control in the last frame's claims
+# ---
+# d:   the desk
+# id:  the control
+# ret: its visible rect, empty if it did not draw
+#[testing]
+fun rect(d: *Probe, id: u64) geom.Rect {
+    var i: usize = 0;
+    for (i < d.u.claims.len) {
+        val c: *ui.Claim = ?d.u.claims.data[i];
+        if (c.id == id) { ret c.rect; }
+        i = i + 1;
+    }
+    ret geom.Rect{};
+}
+
+# press and release at a control's centre and let its effects lay out
+# ---
+# d:   the desk
+# id:  the control
+# ret: whether the control received the press
+#[testing]
+fun press(d: *Probe, id: u64) bool {
+    val r: geom.Rect = rect(d, id);
+    if (geom.empty(r)) { ret false; }
+    val mid: geom.Vec2 = geom.center(r);
+    val p:   geom.Vec2 = geom.vec2(mid.x * d.u.scale, mid.y * d.u.scale);
+    frame(d, io.Input{present: true, mouse: p, pressed: io.BUTTON_LEFT, down: io.BUTTON_LEFT});
+    if (d.u.active != id) { ret false; }
+    frame(d, io.Input{present: true, mouse: p, released: io.BUTTON_LEFT});
+    settle(d);
+    ret true;
+}
+
+# the id scope inside a panel
+# ---
+# i:   the panel index
+# ret: the scroll area's id
+#[testing]
+fun body(i: usize) u64 {
+    ret bid.of(panel.id(i), "#body");
+}
+
+# a world panel choice
+# ---
+# group: the choice group
+# label: the button label
+# ret:   the button's id
+#[testing]
+fun choice(group: str, label: str) u64 {
+    ret bid.of(bid.of(body(panel.WORLD), group), label);
 }
 
 test draw__every_panel_draws_and_its_controls_act {
-    var al:   allo.Allocator;
-    val made: err[allo.Error] = page.make(?al);
-    if (sel made.err) { ret 1; }
-    var s:  sim.Sim;
-    val sm: err[allo.Error] = sim.init(?s, ?al);
-    if (sel sm.err) { ret 1; }
-    var a: app.App;
-    app.init(?a);
-    val at: err[format.Error] = app.attach(?a, ?al);
-    if (sel at.err) { ret 1; }
-    var shown: world.Shown;
-    world.observe(?s, ?shown);
-
-    var pr: Probe;
-    pr.p.ok  = false;
-    pr.sc.a  = ?a;
-    pr.sc.s  = ?shown;
-    pr.sc.p  = ?pr.p;
-    pr.sc.sk = ?pr.sk;
-    sketch.init(?pr.sk, ?al, nil);
-    var d:  blit.driver.Driver;
-    val di: err[allo.Error] = blit.driver.init(?d, ?al, 1280.0, 800.0, probe_ui, (?pr)::ptr);
-    if (sel di.err) { ret 1; }
-    val l: opt[look.Look] = look.apply(?d.ctx);
-    if (sel l.none) { ret 2; }
-    pr.sc.l = l.some;
-    val pe: err[blit.state.Error] = panel.persist(?d.ctx);
-    if (sel pe.err) { ret 2; }
+    var d: Probe;
+    if (!open(?d, 800.0)) { ret 1; }
+    val u: *ui.Ui   = ?d.u;
+    val a: *app.App = ?d.a;
 
     # the default layout: the panels at the sides of the world below the
     # toolbar, every panel keyed apart from the rest
-    blit.driver.steps(?d, 3);
-    if (bctx.collisions(?d.ctx) != 0)                                { ret 3; }
-    if (pr.pt.x0 <= 0.0 || pr.pt.y0 <= 0.0)                          { ret 4; }
-    if (pr.pt.x0 + pr.pt.w >= 1280.0 || pr.pt.y0 + pr.pt.h != 800.0) { ret 5; }
-    if (panel.shown(?d.ctx, panel.SETTINGS))                         { ret 6; }
+    settle(?d);
+    if (!distinct(u))                                            { ret 3; }
+    if (d.pt.x0 <= 0.0 || d.pt.y0 <= 0.0)                        { ret 4; }
+    if (d.pt.x0 + d.pt.w >= 1280.0 || d.pt.y0 + d.pt.h != 800.0) { ret 5; }
+    if (panel.shown(u, panel.SETTINGS))                          { ret 6; }
 
-    if (!blit.driver.click(?d, blit.driver.find(?d, "toolbar/Step"))) { ret 7; }
-    if (a.queue.items.len != 1)                                       { ret 8; }
-    if (!sel a.queue.items.data[0].step)                              { ret 9; }
+    val strip: u64 = bid.of(bid.ROOT, "toolbar");
+    if (!press(?d, bid.of(strip, "Step"))) { ret 7; }
+    if (a.queue.items.len != 1)            { ret 8; }
+    if (!sel a.queue.items.data[0].step)   { ret 9; }
 
     # a rule string no family reads keeps the keyboard, to be put right
-    val field: u64 = blit.driver.find(?d, "Rule/rule string");
-    if (!blit.driver.click(?d, field)) { ret 10; }
-    blit.driver.type_text(?d, "x");
-    blit.driver.key(?d, binp.KEY_ENTER, 0);
-    blit.driver.step(?d);
-    if (!blit.driver.focused(?d, field) || a.rule_text.error == nil) { ret 11; }
-    bctx.unfocus(?d.ctx);
+    val field: u64 = bid.of(body(panel.RULE), "rule string");
+    if (!press(?d, field)) { ret 10; }
+    frame(?d, io.Input{text: "x"});
+    var enter: io.Key = io.Key{code: io.KEY_ENTER};
+    frame(?d, io.Input{keys: ?enter, nkeys: 1});
+    frame(?d, io.Input{});
+    if (!ui.focused(u, field) || a.rule_text.error == nil) { ret 11; }
+    ui.unfocus(u);
 
     # every panel draws, floating, the settings too
     var i: usize = 0;
     for (i < panel.COUNT) {
-        blit.dock.remove(?d.ctx, panel.id(i));
-        panel.show(?d.ctx, ?a, i, true);
+        dock.remove(u, panel.id(i));
+        panel.show(u, a, i, true);
         i = i + 1;
     }
-    blit.driver.steps(?d, 2);
-    if (bctx.collisions(?d.ctx) != 0) { ret 12; }
+    settle(?d);
+    if (!distinct(u)) { ret 12; }
+    i = 0;
+    for (i < panel.COUNT) {
+        if (geom.empty(rect(?d, body(i)))) { ret 26; }
+        i = i + 1;
+    }
+
+    # blit's own close button changes the flag the toolbar sees
+    val bar: u64 = bid.of(panel.id(panel.SETTINGS), "#bar");
+    if (!press(?d, bid.of(bar, "#close")) || panel.shown(u, panel.SETTINGS)) { ret 28; }
 
     # closing every panel gives the world the window below the toolbar, and a
     # reset brings the default layout back
     i = 0;
     for (i < panel.COUNT) {
-        panel.show(?d.ctx, ?a, i, false);
+        panel.show(u, a, i, false);
         i = i + 1;
     }
-    blit.driver.steps(?d, 2);
-    if (pr.pt.x0 != 0.0 || pr.pt.w != 1280.0) { ret 13; }
+    settle(?d);
+    if (d.pt.x0 != 0.0 || d.pt.w != 1280.0) { ret 13; }
     a.relayout = true;
-    blit.driver.steps(?d, 2);
-    if (pr.pt.x0 <= 0.0 || panel.shown(?d.ctx, panel.SETTINGS) || !panel.shown(?d.ctx, panel.RULE)) { ret 14; }
+    settle(?d);
+    if (d.pt.x0 <= 0.0 || panel.shown(u, panel.SETTINGS) || !panel.shown(u, panel.RULE)) { ret 14; }
 
     # hiding the interface gives the world the whole window, the toolbar too,
     # and showing it again brings the world back to where it was
-    val home: f32 = pr.pt.x0;
+    val home: f32 = d.pt.x0;
     a.panel = 0;
-    blit.driver.steps(?d, 2);
-    if (pr.pt.x0 != 0.0 || pr.pt.y0 != 0.0 || pr.pt.w != 1280.0 || pr.pt.h != 800.0) { ret 25; }
+    settle(?d);
+    if (d.pt.x0 != 0.0 || d.pt.y0 != 0.0 || d.pt.w != 1280.0 || d.pt.h != 800.0) { ret 25; }
     a.panel = 1;
-    blit.driver.steps(?d, 2);
-    if (pr.pt.x0 != home || pr.pt.y0 <= 0.0) { ret 27; }
+    settle(?d);
+    if (d.pt.x0 != home || d.pt.y0 <= 0.0) { ret 27; }
 
     # the left side widens by its splitter, the world giving way
-    val x0: f32 = pr.pt.x0;
-    val my: f32 = pr.pt.y0 + pr.pt.h / 2.0;
-    if (!blit.driver.drag(?d, blit.driver.at(?d, x0 - 2.0, my), x0 + 100.0, my)) { ret 20; }
-    blit.driver.steps(?d, 2);
-    val wide: f32 = pr.pt.x0;
-    if (wide < x0 + 90.0) { ret 21; }
+    val start: geom.Vec2 = geom.vec2(home - u.theme.gap * 0.5, d.pt.y0 + d.pt.h * 0.5);
+    val stop:  geom.Vec2 = geom.vec2(start.x + 100.0, start.y);
+    frame(?d, io.Input{present: true, mouse: start, pressed: io.BUTTON_LEFT, down: io.BUTTON_LEFT});
+    if (u.active == 0) { ret 20; }
+    frame(?d, io.Input{present: true, mouse: stop, down: io.BUTTON_LEFT});
+    frame(?d, io.Input{present: true, mouse: stop, released: io.BUTTON_LEFT});
+    settle(?d);
+    val wide: f32 = d.pt.x0;
+    if (wide < home + 90.0) { ret 21; }
 
-    # the layout the settings keep comes back in a new interface, its sizes
-    # with it and the rule panel closed as it was left
-    panel.show(?d.ctx, ?a, panel.RULE, false);
-    blit.driver.step(?d);
-    panel.keep(?d.ctx, ?a);
+    # close the rule tab and keep the resized layout in a fresh interface
+    val tabs: u64 = bid.of(dock.node_of(u, panel.id(panel.RULE)), "#tabs");
+    if (!press(?d, bid.of_int(tabs, bid.of(tabs, "Rule"))) || panel.shown(u, panel.RULE)) { ret 29; }
+    panel.keep(u, a);
     if (a.layout.len == 0 || a.layout.len > 8192) { ret 15; }
-    var kept:   [8192]u8;
-    val kept_n: usize = a.layout.len - 1;
-    var k:      usize = 0;
-    for (k < kept_n) {
-        kept[k] = a.layout.data[k];
-        k       = k + 1;
-    }
-    val freed: err[allo.Error] = blit.driver.free(?d);
-    if (sel freed.err) { ret 1; }
-    var e:  blit.driver.Driver;
-    val ei: err[allo.Error] = blit.driver.init(?e, ?al, 1280.0, 800.0, probe_ui, (?pr)::ptr);
-    if (sel ei.err) { ret 1; }
-    look.apply(?e.ctx);
-    val pe2: err[blit.state.Error] = panel.persist(?e.ctx);
-    if (sel pe2.err) { ret 16; }
-    panel.restore(?e.ctx, ?a);
-    if (a.relayout) { ret 17; }
-    blit.driver.steps(?e, 3);
-    if (panel.shown(?e.ctx, panel.RULE) || !panel.shown(?e.ctx, panel.STATS) || pr.pt.x0 != wide) { ret 18; }
-    # a layout that does not read gives the default one
-    val bad: str = "[dock.1]\nroot = \"x\n";
-    app.keep_layout(?a, bad::*u8, string.str_len(bad));
-    panel.restore(?e.ctx, ?a);
-    if (!a.relayout) { ret 19; }
-    val freed2: err[allo.Error] = blit.driver.free(?e);
-    if (sel freed2.err) { ret 1; }
+    if (!restart(?d))                             { ret 16; }
+    if (a.relayout)                               { ret 17; }
+    settle(?d);
+    if (panel.shown(u, panel.RULE) || !panel.shown(u, panel.STATS) || d.pt.x0 != wide) { ret 18; }
 
-    # and so does one whose space has no central node for the world
-    app.keep_layout(?a, ?kept[0], uncentred(?kept[0], kept_n));
-    var f:  blit.driver.Driver;
-    val fi: err[allo.Error] = blit.driver.init(?f, ?al, 1280.0, 800.0, probe_ui, (?pr)::ptr);
-    if (sel fi.err) { ret 1; }
-    look.apply(?f.ctx);
-    val pe3: err[blit.state.Error] = panel.persist(?f.ctx);
-    if (sel pe3.err) { ret 22; }
-    panel.restore(?f.ctx, ?a);
-    if (!a.relayout) { ret 23; }
-    blit.driver.steps(?f, 3);
-    if (pr.pt.x0 <= 0.0 || pr.pt.x0 + pr.pt.w >= 1280.0 || !panel.shown(?f.ctx, panel.RULE)) { ret 24; }
-    val freed3: err[allo.Error] = blit.driver.free(?f);
-    if (sel freed3.err) { ret 1; }
-    app.dnit(?a);
-    sim.dnit(?s);
-    ret 0;
-}
+    # a cut-short blob gives the default layout, as does a well-formed blob
+    # whose space has no central node for the world
+    a.layout.len = a.layout.len - 1;
+    if (!restart(?d) || !a.relayout) { ret 19; }
+    settle(?d);
+    if (d.pt.x0 != home || !panel.shown(u, panel.RULE)) { ret 22; }
+    val sp: *dock.Space = state.find_of[dock.Space](?u.store, bid.of(bid.ROOT, "dock"));
+    if (sp == nil) { ret 30; }
+    sp.central = 0;
+    panel.keep(u, a);
+    if (!restart(?d) || !a.relayout) { ret 23; }
+    settle(?d);
+    if (d.pt.x0 <= 0.0 || d.pt.x0 + d.pt.w >= 1280.0 || !panel.shown(u, panel.RULE)) { ret 24; }
 
-# a probe of the desk with the world panel in front, in a window tall enough
-# to show all of it; ret 0, or the step that failed
-#[testing]
-fun world_front(d: *blit.driver.Driver, al: *allo.Allocator, pr: *Probe) i32 {
-    val di: err[allo.Error] = blit.driver.init(d, al, 1280.0, 1600.0, probe_ui, pr::ptr);
-    if (sel di.err) { ret 1; }
-    val l: opt[look.Look] = look.apply(?d.ctx);
-    if (sel l.none) { ret 1; }
-    pr.sc.l = l.some;
-    val pe: err[blit.state.Error] = panel.persist(?d.ctx);
-    if (sel pe.err) { ret 1; }
-    blit.driver.steps(d, 2);
-    blit.dock.select(?d.ctx, panel.id(panel.WORLD));
-    blit.driver.steps(d, 2);
-    ret 0;
-}
-
-# click a control by its path; ret whether it took the click
-#[testing]
-fun press(d: *blit.driver.Driver, path: str) bool {
-    val id: u64 = blit.driver.find(d, path);
-    if (!blit.driver.drawn(d, id)) { ret false; }
-    val ok: bool = blit.driver.click(d, id);
-    blit.driver.steps(d, 2);
-    ret ok;
+    # the desk uses logical units but the world renders in device pixels
+    ui.set_scale(u, 2.0);
+    settle(?d);
+    val mid: geom.Rect = rect(?d, bid.of(strip, "strip"));
+    if (d.pt.y0 != geom.bottom(mid) * 2.0 || d.pt.y0 + d.pt.h != 800.0) { ret 31; }
+    if (!close(?d))                                                     { ret 1; }
 }
 
 test draw__the_boundary_and_wall_choices_are_apart_and_each_shows_its_own {
-    var al:   allo.Allocator;
-    val made: err[allo.Error] = page.make(?al);
-    if (sel made.err) { ret 1; }
-    var s:  sim.Sim;
-    val sm: err[allo.Error] = sim.init(?s, ?al);
-    if (sel sm.err) { ret 1; }
-    var a: app.App;
-    app.init(?a);
-    val at: err[format.Error] = app.attach(?a, ?al);
-    if (sel at.err) { ret 1; }
-    var shown: world.Shown;
-    world.observe(?s, ?shown);
-    var pr: Probe;
-    pr.p.ok  = false;
-    pr.sc.a  = ?a;
-    pr.sc.s  = ?shown;
-    pr.sc.p  = ?pr.p;
-    pr.sc.sk = ?pr.sk;
-    sketch.init(?pr.sk, ?al, nil);
+    var d: Probe;
+    if (!open(?d, 1600.0)) { ret 1; }
+    val a: *app.App = ?d.a;
     # a selection shows its operations, whose clear is not the world's
     a.selected = true;
-    var d: blit.driver.Driver;
-    if (world_front(?d, ?al, ?pr) != 0) { ret 1; }
+    settle(?d);
+    dock.select(?d.u, panel.id(panel.WORLD));
+    settle(?d);
 
     # every control of the world panel is keyed apart, and with the draw tool
     # neither shape tool's choice is in effect
-    if (bctx.collisions(?d.ctx) != 0)                                               { ret 2; }
-    if (bounds.lit(?a) != gesture.COUNT + 1 || pages.wall_lit(?a) != gesture.COUNT) { ret 3; }
+    if (!distinct(?d.u))                                                          { ret 2; }
+    if (bounds.lit(a) != gesture.COUNT + 1 || pages.wall_lit(a) != gesture.COUNT) { ret 3; }
 
     # a boundary gesture takes the bounds tool up and leaves the walls' alone
-    if (!press(?d, "World/boundary/Ellipse"))                                       { ret 4; }
+    if (!press(?d, choice("boundary", "Ellipse")))                                  { ret 4; }
     if (a.tool != app.TOOL_BOUNDS || a.shape.kind != gesture.ELLIPSE || a.choosing) { ret 5; }
-    if (bounds.lit(?a) != gesture.ELLIPSE || pages.wall_lit(?a) != gesture.COUNT)   { ret 6; }
+    if (bounds.lit(a) != gesture.ELLIPSE || pages.wall_lit(a) != gesture.COUNT)     { ret 6; }
 
     # a wall gesture takes the wall tool up, and the boundary's shows none
-    if (!press(?d, "World/walls/Polygon"))                                            { ret 7; }
-    if (a.tool != app.TOOL_WALL || a.walls.kind != gesture.POLYGON)                   { ret 8; }
-    if (a.shape.kind != gesture.ELLIPSE)                                              { ret 9; }
-    if (bounds.lit(?a) != gesture.COUNT + 1 || pages.wall_lit(?a) != gesture.POLYGON) { ret 10; }
+    if (!press(?d, choice("walls", "Polygon")))                                     { ret 7; }
+    if (a.tool != app.TOOL_WALL || a.walls.kind != gesture.POLYGON)                 { ret 8; }
+    if (a.shape.kind != gesture.ELLIPSE)                                            { ret 9; }
+    if (bounds.lit(a) != gesture.COUNT + 1 || pages.wall_lit(a) != gesture.POLYGON) { ret 10; }
 
     # switching within each group moves its own choice and no other
-    if (!press(?d, "World/boundary/Freehand"))                                     { ret 11; }
-    if (a.shape.kind != gesture.FREEHAND || a.walls.kind != gesture.POLYGON)       { ret 12; }
-    if (!press(?d, "World/boundary/Pick a region"))                                { ret 13; }
-    if (!a.choosing || bounds.lit(?a) != gesture.COUNT)                            { ret 14; }
-    if (!press(?d, "World/walls/Rectangle"))                                       { ret 15; }
-    if (a.walls.kind != gesture.RECT || a.shape.kind != gesture.FREEHAND)          { ret 16; }
-    if (pages.wall_lit(?a) != gesture.RECT || bounds.lit(?a) != gesture.COUNT + 1) { ret 17; }
-    if (bctx.collisions(?d.ctx) != 0)                                              { ret 18; }
-
-    val freed: err[allo.Error] = blit.driver.free(?d);
-    if (sel freed.err) { ret 1; }
-    app.dnit(?a);
-    sim.dnit(?s);
-    ret 0;
+    if (!press(?d, choice("boundary", "Freehand")))                              { ret 11; }
+    if (a.shape.kind != gesture.FREEHAND || a.walls.kind != gesture.POLYGON)     { ret 12; }
+    if (!press(?d, choice("boundary", "Pick a region")))                         { ret 13; }
+    if (!a.choosing || bounds.lit(a) != gesture.COUNT)                           { ret 14; }
+    if (!press(?d, choice("walls", "Rectangle")))                                { ret 15; }
+    if (a.walls.kind != gesture.RECT || a.shape.kind != gesture.FREEHAND)        { ret 16; }
+    if (pages.wall_lit(a) != gesture.RECT || bounds.lit(a) != gesture.COUNT + 1) { ret 17; }
+    if (!distinct(?d.u))                                                         { ret 18; }
+    if (!close(?d))                                                              { ret 1; }
 }
 
 test draw__a_tool_taken_up_by_key_brings_its_controls_into_view {
-    var al:   allo.Allocator;
-    val made: err[allo.Error] = page.make(?al);
-    if (sel made.err) { ret 1; }
-    var s:  sim.Sim;
-    val sm: err[allo.Error] = sim.init(?s, ?al);
-    if (sel sm.err) { ret 1; }
-    var a: app.App;
-    app.init(?a);
-    val at: err[format.Error] = app.attach(?a, ?al);
-    if (sel at.err) { ret 1; }
-    var shown: world.Shown;
-    world.observe(?s, ?shown);
-    var pr: Probe;
-    pr.p.ok  = false;
-    pr.sc.a  = ?a;
-    pr.sc.s  = ?shown;
-    pr.sc.p  = ?pr.p;
-    pr.sc.sk = ?pr.sk;
-    sketch.init(?pr.sk, ?al, nil);
-    var d:  blit.driver.Driver;
-    val di: err[allo.Error] = blit.driver.init(?d, ?al, 1280.0, 800.0, probe_ui, (?pr)::ptr);
-    if (sel di.err) { ret 1; }
-    val l: opt[look.Look] = look.apply(?d.ctx);
-    if (sel l.none) { ret 1; }
-    pr.sc.l = l.some;
-    val pe: err[blit.state.Error] = panel.persist(?d.ctx);
-    if (sel pe.err) { ret 1; }
-    blit.driver.steps(?d, 3);
+    var d: Probe;
+    if (!open(?d, 800.0)) { ret 1; }
+    val a: *app.App = ?d.a;
+    settle(?d);
 
     # the rule panel is in front, and the walls fold away
-    if (blit.driver.drawn(?d, blit.driver.find(?d, "World/walls/Rectangle"))) { ret 2; }
+    val id: u64 = choice("walls", "Rectangle");
+    if (!geom.empty(rect(?d, id))) { ret 2; }
     a.world_open[app.SECTION_WALLS] = 0;
 
     # the wall tool's key brings the world panel to the front, the walls open
     # and in view at its top
-    app.pick_tool(?a, app.TOOL_WALL);
-    blit.driver.steps(?d, 2);
-    blit.driver.settle(?d);
+    app.pick_tool(a, app.TOOL_WALL);
+    settle(?d);
     if (a.world_open[app.SECTION_WALLS] == 0 || a.reveal != app.WORLD_SECTIONS) { ret 3; }
-    val wall: opt[bctx.Area] = blit.driver.rect(?d, blit.driver.find(?d, "World/walls/Rectangle"));
-    if (sel wall.none)        { ret 4; }
-    if (wall.some.y0 > 300.0) { ret 5; }
+    val wall: geom.Rect = rect(?d, id);
+    if (geom.empty(wall)) { ret 4; }
+    if (wall.y > 300.0)   { ret 5; }
 
     # a tool taken up in the panel leaves it where it is
-    val off: f32 = blit.state.get[blit.widget.Scroll](?d.ctx, blit.id.child(panel.id(panel.WORLD), "#body")).offset;
-    if (!press(?d, "World/walls/Ellipse")) { ret 6; }
-    blit.driver.steps(?d, 2);
-    if (blit.state.get[blit.widget.Scroll](?d.ctx, blit.id.child(panel.id(panel.WORLD), "#body")).offset != off) { ret 7; }
-
-    val freed: err[allo.Error] = blit.driver.free(?d);
-    if (sel freed.err) { ret 1; }
-    app.dnit(?a);
-    sim.dnit(?s);
-    ret 0;
+    if (!press(?d, choice("walls", "Ellipse")))                      { ret 6; }
+    if (a.walls.kind != gesture.ELLIPSE || rect(?d, id).y != wall.y) { ret 7; }
+    if (!close(?d))                                                  { ret 1; }
 }

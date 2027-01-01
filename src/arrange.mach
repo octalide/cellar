@@ -9,12 +9,17 @@
 # small enough to edit. a large pattern is previewed from a texture
 # (cellar.sketch) rather than a rectangle a cell.
 
-use bctx: blit.context;
-use binp: blit.input;
-use bint: blit.interact;
-use blay: blit.layout;
-use blit.lib.blit;
-use bw: blit.widget;
+use blit.core.color.Color;
+use blit.core.draw;
+use blit.core.geom;
+use blit.core.io;
+use blit.core.layout;
+use blit.core.text.Font;
+use bui: blit.core.ui;
+use blit.widgets.button.button;
+use blit.widgets.field;
+use blit.widgets.paint;
+use blit.widgets.toggle.toggle;
 use cellar.app;
 use cellar.command;
 use cellar.library;
@@ -52,22 +57,17 @@ pub fun stamp_active(a: *app.App, x: i64, y: i64) {
 }
 
 # a pattern's live cells scaled into a box across the column, PREVIEW tall
-fun preview(ui: *bctx.Context, sk: *sketch.Sketches, p: *pattern.Pattern) {
-    val ph: f32       = bctx.px(ui, PREVIEW);
-    val r:  bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(ph), 0.0, ph);
-    bctx.quad(ui, r.x0, r.y0, r.x1, r.y1, look.colour(theme.WORLD, 1.0));
-    var span: usize = p.w;
-    if (p.h > span) { span = p.h; }
-    if (span == 0)  { span = 1; }
-    val m:  f32 = bctx.px(ui, 12.0);
-    var cs: f32 = (r.y1 - r.y0 - m) / span::f32;
-    if ((r.x1 - r.x0 - m) / span::f32 < cs) { cs = (r.x1 - r.x0 - m) / span::f32; }
-    val ox:   f32             = r.x0 + (r.x1 - r.x0 - p.w::f32 * cs) / 2.0;
-    val oy:   f32             = r.y0 + (r.y1 - r.y0 - p.h::f32 * cs) / 2.0;
-    val live: blit.draw.Color = look.colour(theme.ACCENT, 1.0);
+fun preview(ui: *bui.Ui, sk: *sketch.Sketches, p: *pattern.Pattern) {
+    val r: geom.Rect = layout.next(ui, layout.fill(), layout.px(PREVIEW));
+    draw.rect(?ui.dl, r, look.colour(theme.WORLD, 1.0));
+    if (p.w == 0 || p.h == 0 || r.w <= 12.0) { ret; }
+
+    val cs:   f32       = (geom.min(r.w, r.h) - 12.0) / geom.max(p.w::f32, p.h::f32);
+    val dest: geom.Rect = geom.centered(r, p.w::f32 * cs, p.h::f32 * cs);
+    val live: Color     = look.colour(theme.ACCENT, 1.0);
     if (sketch.large(p.w, p.h)) {
-        val img: opt[blit.draw.Image] = sketch.image(sk, ?sk.preview, p, 0, cs);
-        if (sel img.some) { bctx.image_at(ui, img.some, ox, oy, ox + p.w::f32 * cs, oy + p.h::f32 * cs, live); }
+        val img: opt[sketch.Image] = sketch.image(sk, ?sk.preview, p, 0, cs * ui.scale);
+        if (sel img.some) { draw.image(?ui.dl, img.some.tex, dest, img.some.uv, live); }
         ret;
     }
     var gap: f32 = 0.0;
@@ -77,9 +77,9 @@ fun preview(ui: *bctx.Context, sk: *sketch.Sketches, p: *pattern.Pattern) {
         var x: usize = 0;
         for (x < p.w) {
             if (pattern.get(p, x, y) != 0) {
-                val qx: f32 = ox + x::f32 * cs;
-                val qy: f32 = oy + y::f32 * cs;
-                bctx.quad(ui, qx, qy, qx + cs - gap, qy + cs - gap, live);
+                val qx: f32 = dest.x + x::f32 * cs;
+                val qy: f32 = dest.y + y::f32 * cs;
+                draw.rect(?ui.dl, geom.rect(qx, qy, cs - gap, cs - gap), live);
             }
             x = x + 1;
         }
@@ -102,31 +102,31 @@ fun ink_colour(a: *app.App, r: *rule.Rule, state: u32) u32 {
 # the custom pattern as a grid across the column, each cell in its state's
 # colour; a press paints the cell under it in the ink, or clears it when it
 # holds the ink
-fun editor(ui: *bctx.Context, a: *app.App, r: *rule.Rule, p: *pattern.Pattern) {
-    val av: bctx.Area = bw.avail(ui);
-    val c:  f32       = (av.x1 - av.x0) / p.w::f32;
-    val g:  bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(c * p.h::f32), 0.0, c * p.h::f32);
-    val h:  bint.Hit  = bint.hit(ui, bctx.id_of(ui, "editor"), g.x0, g.y0, g.x0 + c * p.w::f32, g.y1, binp.BUTTON_LEFT);
-    bctx.quad(ui, g.x0, g.y0, g.x0 + c * p.w::f32, g.y1, look.colour(theme.WORLD, 1.0));
+fun editor(ui: *bui.Ui, a: *app.App, r: *rule.Rule, p: *pattern.Pattern) {
+    if (p.w == 0 || p.h == 0) { ret; }
+    val c: f32          = layout.avail(ui).w / p.w::f32;
+    val g: geom.Rect    = layout.next(ui, layout.fill(), layout.px(c * p.h::f32));
+    val h: bui.Response = bui.interact(ui, bui.id(ui, "editor"), g, bui.Sense{click: true});
+    draw.rect(?ui.dl, g, look.colour(theme.WORLD, 1.0));
     var y: usize = 0;
     for (y < p.h) {
         var x: usize = 0;
         for (x < p.w) {
-            val cx0: f32 = g.x0 + x::f32 * c;
-            val cy0: f32 = g.y0 + y::f32 * c;
+            val cx0: f32 = g.x + x::f32 * c;
+            val cy0: f32 = g.y + y::f32 * c;
             val st:  u8  = pattern.get(p, x, y);
             var col: u32 = theme.CONTROL;
             if (st != 0 && st::u32 < rule.states(r)) { col = ink_colour(a, r, st::u32); }
             or (st != 0)                             { col = theme.ACCENT; }
-            bctx.quad(ui, cx0 + 1.0, cy0 + 1.0, cx0 + c, cy0 + c, look.colour(col, 1.0));
+            draw.rect(?ui.dl, geom.rect(cx0 + 1.0, cy0 + 1.0, c - 1.0, c - 1.0), look.colour(col, 1.0));
             x = x + 1;
         }
         y = y + 1;
     }
     # toggle on the press, so one click flips exactly one cell
     if (h.pressed) {
-        val ux: usize = ((h.mx - g.x0) / c)::usize;
-        val uy: usize = ((h.my - g.y0) / c)::usize;
+        val ux: usize = ((ui.mouse.x - g.x) / c)::usize;
+        val uy: usize = ((ui.mouse.y - g.y) / c)::usize;
         if (ux < p.w && uy < p.h) {
             var v: u8 = a.ink;
             if (pattern.get(p, ux, uy) == a.ink) { v = 0; }
@@ -141,22 +141,33 @@ fun pick(a: *app.App, i: usize) {
     a.tool        = app.TOOL_STAMP;
 }
 
+# a library button, lit when selected
+# ---
+# ui:   the interface
+# name: the category or pattern name
+# on:   whether it is selected
+# ret:  whether the button was clicked
+fun item(ui: *bui.Ui, name: str, on: bool) bool {
+    val r: geom.Rect    = layout.next(ui, layout.fill(), layout.px(ui.theme.unit));
+    val h: bui.Response = bui.interact(ui, bui.id(ui, name), r, bui.Sense{click: true, key: true});
+    if (on) { paint.accent(ui, r, h); }
+    or      { paint.control(ui, r, h); }
+    bui.label_center(ui, name, r, paint.ink(ui, on));
+    ret h.clicked;
+}
+
 # the categories to browse, and the custom pattern, two to a row
-fun categories(ui: *bctx.Context, a: *app.App) {
-    val h: f32       = bw.control_height(ui);
-    val n: usize     = library.CATEGORY_COUNT + 1;
-    var r: bctx.Area = bctx.Area{x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0};
-    var i: usize     = 0;
-    for (i < n) {
-        val col: usize = i % 2;
-        if (col == 0) { r = bw.place(ui, blay.fill(1.0), blay.fixed(h), 0.0, h); }
+fun categories(ui: *bui.Ui, a: *app.App) {
+    layout.grid(ui, 2);
+    var i: usize = 0;
+    for (i <= library.CATEGORY_COUNT) {
         var name: str  = "Custom";
         var on:   bool = a.pattern_sel == app.CUSTOM && a.tool == app.TOOL_STAMP;
         if (i < library.CATEGORY_COUNT) {
             name = library.category(i).name;
             on   = a.browse == i;
         }
-        if (bw.button_at(ui, name, bw.cell_x0(ui, col, 2), r.y0, bw.cell_x1(ui, col, 2), r.y1, on)) {
+        if (item(ui, name, on)) {
             if (i < library.CATEGORY_COUNT) {
                 a.browse = i;
                 a.page   = 0;
@@ -165,10 +176,11 @@ fun categories(ui: *bctx.Context, a: *app.App) {
         }
         i = i + 1;
     }
+    layout.end(ui);
 }
 
 # the listed patterns, a page at a time, with the pages to turn
-fun list(ui: *bctx.Context, l: look.Look, a: *app.App, query: str) {
+fun list(ui: *bui.Ui, l: look.Look, a: *app.App, query: str) {
     val lib:   *library.Library = ?a.library;
     var total: usize            = 0;
     var i:     usize            = 0;
@@ -188,15 +200,12 @@ fun list(ui: *bctx.Context, l: look.Look, a: *app.App, query: str) {
     for (i < library.count(lib) && k < first + PAGE_ROWS) {
         if (library.listed(lib, i, query, a.browse)) {
             if (k >= first) {
-                var name: [1]str;
-                name[0] = library.name(lib, i);
-                var on: usize = 1;
-                if (a.pattern_sel == i && a.tool == app.TOOL_STAMP) { on = 0; }
-                bctx.push_id_int(ui, i::u64);
-                if (bw.button_grid(ui, ?name[0], 1, 1, on) == 0) {
-                    app.pick(a, i, (ui.in.mods & binp.MOD_SHIFT) != 0);
+                val on: bool = a.pattern_sel == i;
+                bui.push_id_int(ui, i::u64);
+                if (item(ui, library.name(lib, i), on)) {
+                    app.pick(a, i, (ui.in.mods & io.MOD_SHIFT) != 0);
                 }
-                bctx.pop_id(ui);
+                bui.pop_id(ui);
             }
             k = k + 1;
         }
@@ -213,7 +222,7 @@ fun list(ui: *bctx.Context, l: look.Look, a: *app.App, query: str) {
     var turn: [2]str;
     turn[0] = "Previous";
     turn[1] = "Next";
-    val t: usize = bw.buttons(ui, ?turn[0], 2);
+    val t: usize = look.choice(ui, "page", ?turn[0], 2, 2, 2);
     if (t == 0 && a.page > 0)         { a.page = a.page - 1; }
     if (t == 1 && a.page + 1 < pages) { a.page = a.page + 1; }
 }
@@ -243,30 +252,27 @@ fun area_tip(op: u8) str {
 }
 
 # the operations on the selection, two to a row
-pub fun selection(ui: *bctx.Context, l: look.Look, a: *app.App) {
+pub fun selection(ui: *bui.Ui, l: look.Look, a: *app.App) {
     if (!a.selected) {
         look.note(ui, l, "Drag on the world to select");
         ret;
     }
-    var labels: [command.AREA_COUNT]str;
-    var op:     u8 = 0;
-    for (op < command.AREA_COUNT) {
-        labels[op] = area_label(op);
-        op         = op + 1;
-    }
     # the world panel has a clear of its own, so the operations key their
     # buttons apart from it
-    bctx.push_id_str(ui, "selection");
-    val hit: usize = bw.button_grid(ui, ?labels[0], command.AREA_COUNT::usize, 2, command.AREA_COUNT::usize);
-    op = 0;
+    bui.push_id(ui, "selection");
+    layout.grid(ui, 2);
+    var op: u8 = 0;
     for (op < command.AREA_COUNT) {
-        look.key_tip(ui, labels[op], area_tip(op));
+        val label: str = area_label(op);
+        if (button(ui, label).clicked) { app.area(a, op); }
+        look.key_tip(ui, label, area_tip(op));
         op = op + 1;
     }
-    bctx.pop_id(ui);
-    if (hit < command.AREA_COUNT::usize) { app.area(a, hit::u8); }
+    layout.end(ui);
+    bui.pop_id(ui);
     # a copy keeps the walls always, and the boundary inside it when asked
-    bw.toggle(ui, "Copy keeps the boundary", ?a.copy_bound);
+    var keep: bool = a.copy_bound != 0;
+    if (toggle(ui, "Copy keeps the boundary", ?keep).changed) { a.copy_bound = keep::u8; }
 }
 
 # the rule's live states as swatches, INKS_ROW to a row, the ink framed; a
@@ -274,7 +280,7 @@ pub fun selection(ui: *bctx.Context, l: look.Look, a: *app.App) {
 # the one live state, and shows nothing
 # ---
 # ret: whether a state was picked
-pub fun inks(ui: *bctx.Context, l: look.Look, a: *app.App, r: *rule.Rule) bool {
+pub fun inks(ui: *bui.Ui, l: look.Look, a: *app.App, r: *rule.Rule) bool {
     val n: u32 = rule.states(r);
     if (n <= 2) { ret false; }
     var picked: bool  = false;
@@ -284,30 +290,22 @@ pub fun inks(ui: *bctx.Context, l: look.Look, a: *app.App, r: *rule.Rule) bool {
     o     = text.buf_str(?rd[0], o, ", Q steps");
     rd[o] = 0;
     look.note(ui, l, ?rd[0]);
-    val av:  bctx.Area = bw.avail(ui);
-    val g:   f32       = bctx.px(ui, 4.0);
-    val sz:  f32       = (av.x1 - av.x0 - g * (INKS_ROW - 1)::f32) / INKS_ROW::f32;
-    val t:   f32       = bctx.px(ui, 2.0);
-    val in:  f32       = bctx.px(ui, 4.0);
-    var row: bctx.Area = bctx.Area{x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0};
-    var st:  u32       = 1;
-    bctx.push_style(ui, l.small);
+    val body: Font = ui.theme.font;
+    ui.theme.font = l.small;
+    val sz: f32 = (layout.avail(ui).w - ui.theme.gap * (INKS_ROW - 1)::f32) / INKS_ROW::f32;
+    bui.push_id(ui, "ink");
+    layout.grid(ui, INKS_ROW::u32);
+    var st: u32 = 1;
     for (st < n) {
-        val i: usize = ((st - 1) % INKS_ROW::u32)::usize;
-        if (i == 0) { row = bw.place(ui, blay.fill(1.0), blay.fixed(sz), 0.0, sz); }
-        val x0: f32 = row.x0 + i::f32 * (sz + g);
-        val y0: f32 = row.y0;
-        bctx.push_id_int(ui, st::u64);
-        val h: bint.Hit = bint.hit(ui, bctx.id_of(ui, "ink"), x0, y0, x0 + sz, y0 + sz, binp.BUTTON_LEFT);
-        bctx.pop_id(ui);
-        val on: bool = st == a.ink::u32;
-        if (on)    { bctx.frame(ui, x0, y0, x0 + sz, y0 + sz, t, look.colour(theme.TEXT, 1.0)); }
-        or (h.hot) { bctx.frame(ui, x0, y0, x0 + sz, y0 + sz, t, look.colour(theme.TEXT_DIM, 1.0)); }
+        val box: geom.Rect    = layout.next(ui, layout.fill(), layout.px(sz));
+        val h:   bui.Response = bui.interact(ui, bui.id_int(ui, st::u64), box, bui.Sense{click: true, key: true});
+        if (st == a.ink::u32) { draw.stroke(?ui.dl, box, geom.Radii{}, 2.0, look.colour(theme.TEXT, 1.0)); }
+        or (h.hovered)        { draw.stroke(?ui.dl, box, geom.Radii{}, 2.0, look.colour(theme.TEXT_DIM, 1.0)); }
         val c: u32 = ink_colour(a, r, st);
-        bctx.quad(ui, x0 + in, y0 + in, x0 + sz - in, y0 + sz - in, look.colour(c, 1.0));
+        draw.rect(?ui.dl, geom.inset(box, 4.0), look.colour(c, 1.0));
         var num: [4]u8;
         num[text.buf_u64(?num[0], 0, st::u64)] = 0;
-        look.text_centre(ui, ?num[0], x0, y0, x0 + sz, y0 + sz, look.colour(label_ink(c), 1.0));
+        bui.label_center(ui, ?num[0], box, look.colour(label_ink(c), 1.0));
         if (h.clicked) {
             a.ink  = st::u8;
             a.tool = app.TOOL_DRAW;
@@ -315,7 +313,9 @@ pub fun inks(ui: *bctx.Context, l: look.Look, a: *app.App, r: *rule.Rule) bool {
         }
         st = st + 1;
     }
-    bctx.pop_style(ui);
+    layout.end(ui);
+    bui.pop_id(ui);
+    ui.theme.font = body;
     ret picked;
 }
 
@@ -339,13 +339,15 @@ pub fun label_ink(c: u32) u32 {
 # a:  application state
 # s:  the world as shown, whose rule gives the states
 # sk: the sketches large patterns are previewed from
-pub fun patterns(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, sk: *sketch.Sketches) {
-    if ((bw.text_field(ui, "search", ?a.search, "Search patterns") & blit.field.EDITED) != 0) { a.page = 0; }
-    val query: str = blit.field.text(?a.search);
+pub fun patterns(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown, sk: *sketch.Sketches) {
+    val search: bui.Response = field.field(ui, "###search", ?a.search, "Search patterns");
+    if (search.changed) { a.page = 0; }
+    if (search.clicked) { bui.unfocus(ui); }
+    val query: str = field.as_str(?a.search);
     if (query[0] == 0) { categories(ui, a); }
-    bctx.push_id_str(ui, "patterns");
+    bui.push_id(ui, "patterns");
     list(ui, l, a, query);
-    bctx.pop_id(ui);
+    bui.pop_id(ui);
 
     val p: *pattern.Pattern = active(a);
     if (p == ?a.custom) {
@@ -369,7 +371,7 @@ pub fun patterns(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, 
             preview(ui, sk, p);
         }
         orient(ui, a);
-        if (bw.button(ui, "Clear pattern")) { pattern.clear(p); }
+        if (button(ui, "Clear pattern").clicked) { pattern.clear(p); }
         ret;
     }
     look.note(ui, l, pattern.name(p));
@@ -378,13 +380,11 @@ pub fun patterns(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, 
 }
 
 # how the stamp is laid down: turned and flipped
-fun orient(ui: *bctx.Context, a: *app.App) {
-    var acts: [2]str;
-    acts[0] = "Rotate";
-    acts[1] = "Flip";
-    val hit: usize = bw.buttons(ui, ?acts[0], 2);
-    look.key_tip(ui, acts[0], "Z");
-    look.key_tip(ui, acts[1], "X");
-    if (hit == 0) { a.orient = pattern.orient_turn(a.orient); }
-    if (hit == 1) { a.orient = pattern.orient_flip(a.orient); }
+fun orient(ui: *bui.Ui, a: *app.App) {
+    layout.grid(ui, 2);
+    if (button(ui, "Rotate").clicked) { a.orient = pattern.orient_turn(a.orient); }
+    look.key_tip(ui, "Rotate", "Z");
+    if (button(ui, "Flip").clicked) { a.orient = pattern.orient_flip(a.orient); }
+    look.key_tip(ui, "Flip", "X");
+    layout.end(ui);
 }

@@ -5,23 +5,19 @@
 # span, rule and speed, which reads the measured rate against the set one. it fades back as the cursor comes near, so it never
 # hides the cells under it. the zoom sits in the bottom-left corner with the
 # cell under the cursor beside it, messages flash at the bottom centre of the world, and
-# the key reference opens over everything. each is a blit overlay, which
-# claims nothing of its own, so the world under them stays in reach; the key
-# reference lies over a scrim that takes every press and closes it. what
-# belongs to the world (the readout, the position and the selection's size)
-# lies in the base band with the world, beneath the docks and the windows.
+# the key reference opens over everything. the readouts draw on the world's
+# layer without claiming input, so the cells beneath stay in reach. only the
+# buttons and the key reference's full-window scrim take clicks.
 
-use blit.band;
-use bctx: blit.context;
-use binp: blit.input;
-use bint: blit.interact;
-use blay: blit.layout;
-use blit.lib.blit;
-use bov:    blit.overlay;
-use bstyle: blit.style;
-use btext:  blit.text;
-use btoast: blit.toast;
-use bw:     blit.widget;
+use blit.core.draw;
+use blit.core.geom;
+use blit.core.io;
+use blit.core.layer;
+use blit.core.layout;
+use blit.core.prim;
+use btext: blit.core.text;
+use bctx:  blit.core.ui;
+use blit.widgets.button.button;
 use cellar.app;
 use cellar.ceiling;
 use cellar.command;
@@ -37,38 +33,37 @@ use cellar.theme;
 use cellar.world;
 use allo: std.allocator;
 use std.allocator.page;
+use std.collections.vector;
+use std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
 use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string;
 use std.types.string.str;
 
-# the key reference and its scrim stack above every other overlay
-val HELP_ORDER: u32 = 10;
-# the key the flashed message is posted under
-val MESSAGE: str = "message";
-# seconds a held message is posted for, longer than any wait it stands for
-val HELD: f64 = 86400.0;
-
-# the world's port as an area of the interface
-fun area(pt: render.Port) bctx.Area {
-    ret bctx.Area{x0: pt.x0, y0: pt.y0, x1: pt.x0 + pt.w, y1: pt.y0 + pt.h};
-}
-
 # the gap kept between a heads-up box and the edge of the world's port
 val HUD_MARGIN: f32 = 12.0;
 
-fun maxf(a: f32, b: f32) f32 {
-    if (a > b) { ret a; }
-    ret b;
+# the world's port in blit's logical pixels
+# ---
+# ui:  the interface
+# pt:  the port in window pixels
+# ret: the rect to draw in
+fun area(ui: *bctx.Ui, pt: render.Port) geom.Rect {
+    ret geom.rect(pt.x0 / ui.scale, pt.y0 / ui.scale, pt.w / ui.scale, pt.h / ui.scale);
 }
 
-fun minf(a: f32, b: f32) f32 {
-    if (a < b) { ret a; }
-    ret b;
+# draw the background and edge of a heads-up box
+# ---
+# ui: the interface
+# r:  the outer rect
+fun panel(ui: *bctx.Ui, r: geom.Rect) {
+    draw.rect(?ui.dl, r, look.colour(theme.PANEL, 1.0));
+    draw.stroke(?ui.dl, r, geom.Radii{}, 1.0, look.colour(theme.PANEL_EDGE, 1.0));
 }
 
 # the readout of the world's state
@@ -78,7 +73,7 @@ fun minf(a: f32, b: f32) f32 {
 # a:  application state
 # s:  the world as shown
 # pt: the world's port
-pub fun readout(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, pt: render.Port) {
+pub fun readout(ui: *bctx.Ui, l: look.Look, a: *app.App, s: *world.Shown, pt: render.Port) {
     var gen: [32]u8;
     gen[text.buf_grouped(?gen[0], 0, world.generation(s))] = 0;
     var pop: [32]u8;
@@ -133,56 +128,75 @@ pub fun readout(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, p
         n     = 6;
     }
 
-    var o: bov.Overlay = bov.on_rect(area(pt), bov.TOP_LEFT, bov.TOP_LEFT);
-    o.dx   = bctx.px(ui, HUD_MARGIN);
-    o.dy   = bctx.px(ui, HUD_MARGIN);
-    o.fade = bov.Fade{dist: bctx.px(ui, 36.0), near: 0.25, far: 1.0};
-    o.band = band.BASE;
-    bstyle.push_class(ui, l.hud);
-    bstyle.push_class(ui, l.pad);
-    val shown: bov.Shown = bov.begin(ui, "readout", o);
-    bctx.push_style(ui, l.small);
+    val port: geom.Rect = area(ui, pt);
+    val px:   f32       = look.READOUT_PAD_X;
+    val py:   f32       = look.READOUT_PAD_Y;
+    val room: f32       = port.w - 2.0 * (HUD_MARGIN + px);
+    if (room <= 0.0) { ret; }
+    val body: btext.Font = ui.theme.font;
+    ui.theme.font = l.small;
+    fin { ui.theme.font = body; }
 
-    # the fields flow into rows no wider than the world's port leaves, the
-    # least important last. one wider than a row on its own is cut to it
-    val lh:   f32       = bctx.line_height(ui);
-    val room: f32       = maxf(pt.w - bctx.px(ui, HUD_MARGIN) * 2.0 - bctx.px(ui, look.READOUT_PAD_X) * 2.0, 0.0);
-    var fo:   blay.Flow = bw.flow(ui);
-    fo.gap     = bctx.px(ui, 14.0);
-    fo.row_gap = bctx.px(ui, 4.0);
-    bw.size_next(ui, blay.limit(blay.fit(), 0.0, room), blay.fit());
-    bw.begin_flow(ui, "readout", fo);
-
-    # the state's icon is 2k wide, the flow's gap setting the first field off it
-    val k:  f32       = bctx.px(ui, 4.0);
-    val r:  bctx.Area = bw.place(ui, blay.fixed(k * 2.0), blay.fixed(lh), k * 2.0, lh);
-    val cy: f32       = r.y0 + lh / 2.0;
-    val x0: f32       = r.x0;
-    if (world.running(s)) { bctx.tri(ui, x0, cy - k * 1.2, x0, cy + k * 1.2, x0 + k * 2.0, cy, look.colour(theme.ACCENT, 1.0)); }
-    or {
-        val dim: blit.draw.Color = look.colour(theme.TEXT_DIM, 1.0);
-        bctx.quad(ui, x0, cy - k * 1.1, x0 + k * 0.7, cy + k * 1.1, dim);
-        bctx.quad(ui, x0 + k * 1.3, cy - k * 1.1, x0 + k * 2.0, cy + k * 1.1, dim);
-    }
-    var i: usize = 0;
+    # measure and wrap before drawing so the background and fade fit all rows
+    val lh:        f32   = bctx.line_height(ui);
+    val start:     f32   = port.x + HUD_MARGIN + px;
+    val top:       f32   = port.y + HUD_MARGIN + py;
+    val icon:      f32   = 8.0;
+    val gap:       f32   = 14.0;
+    val label_gap: f32   = 5.0;
+    var fields:    [6]geom.Rect;
+    var used:      f32   = icon;
+    var widest:    f32   = icon;
+    var y:         f32   = top;
+    var i:         usize = 0;
     for (i < n) {
-        var nat: f32 = bctx.text_width(ui, vs[i]);
-        if (ls[i] != nil) { nat = nat + bctx.text_width(ui, ls[i]) + bctx.px(ui, 5.0); }
-        val b:  bctx.Area       = bw.place(ui, blay.fit(), blay.fixed(lh), nat, lh);
-        var lc: blit.draw.Color = look.colour(theme.TEXT_FAINT, 1.0);
-        var vc: blit.draw.Color = look.colour(theme.TEXT, 1.0);
-        var ln: usize           = 0;
-        if (ls[i] != nil) { ln = string.str_len(ls[i]); }
-        or                { vc = look.colour(theme.ACCENT, 1.0); }
-        btext.fit_pair(ui, bov.KIND_OVERLAY, ls[i], ln, lc, vs[i], vc, bctx.px(ui, 5.0), b.y0, b);
+        var w: f32 = geom.ceil(bctx.text_width(ui, vs[i]));
+        if (ls[i] != nil) { w = w + geom.ceil(bctx.text_width(ui, ls[i])) + label_gap; }
+        w = geom.min(w, room);
+        if (used + gap + w > room) {
+            used = 0.0;
+            y    = y + lh + 4.0;
+        }
+        or { used = used + gap; }
+        fields[i] = geom.rect(start + used, y, w, lh);
+        used      = used + w;
+        widest    = geom.max(widest, used);
+        i         = i + 1;
+    }
+
+    val box:  geom.Rect = geom.rect(start - px, top - py, widest + px * 2.0, y - top + lh + py * 2.0);
+    var fade: f32       = 1.0;
+    if (ui.in.present) {
+        val dx: f32 = geom.max(box.x - ui.mouse.x, ui.mouse.x - geom.right(box));
+        val dy: f32 = geom.max(box.y - ui.mouse.y, ui.mouse.y - geom.bottom(box));
+        fade = geom.lerp(0.25, 1.0, geom.clamp(geom.max(dx, dy) / 36.0, 0.0, 1.0));
+    }
+    draw.push_clip(?ui.dl, port);
+    val alpha: f32 = draw.set_alpha(?ui.dl, ui.dl.alpha * fade);
+    panel(ui, box);
+    val cy: f32 = top + lh / 2.0;
+    if (world.running(s)) {
+        draw.triangle(?ui.dl, geom.vec2(start, cy - 5.0), geom.vec2(start, cy + 5.0), geom.vec2(start + icon, cy), look.colour(theme.ACCENT, 1.0));
+    }
+    or {
+        draw.rect(?ui.dl, geom.rect(start, cy - 4.5, 3.0, 9.0), look.colour(theme.TEXT_DIM, 1.0));
+        draw.rect(?ui.dl, geom.rect(start + 5.0, cy - 4.5, 3.0, 9.0), look.colour(theme.TEXT_DIM, 1.0));
+    }
+    i = 0;
+    for (i < n) {
+        var field: geom.Rect = fields[i];
+        var ink:   u32       = theme.TEXT;
+        if (ls[i] != nil) {
+            val label: geom.Rect = geom.cut_left(?field, geom.ceil(bctx.text_width(ui, ls[i])));
+            bctx.label_in(ui, ls[i], label, look.colour(theme.TEXT_FAINT, 1.0));
+            geom.cut_left(?field, label_gap);
+        }
+        or                 { ink = theme.ACCENT; }
+        if (field.w > 0.0) { bctx.label_in(ui, vs[i], field, look.colour(ink, 1.0)); }
         i = i + 1;
     }
-    bw.end_flow(ui);
-
-    bctx.pop_style(ui);
-    bov.end(ui, shown);
-    bstyle.pop(ui);
-    bstyle.pop(ui);
+    draw.set_alpha(?ui.dl, alpha);
+    draw.pop_clip(?ui.dl);
 }
 
 # append a zoom's scale to the second place, its trailing zeros dropped
@@ -223,83 +237,65 @@ val CELL_DIGITS: usize = 7;
 # mx:   cursor x in screen pixels
 # my:   cursor y in screen pixels
 # ret:  1 when the zoom button was pressed to zoom in, -1 to zoom out, else 0
-pub fun position(ui: *bctx.Context, l: look.Look, cam: render.Camera, pt: render.Port, over: bool, mx: f32, my: f32) i32 {
+pub fun position(ui: *bctx.Ui, l: look.Look, cam: render.Camera, pt: render.Port, over: bool, mx: f32, my: f32) i32 {
     var zb: [48]u8;
     zb[zoom_text(?zb[0], cam.ppc)] = 0;
 
-    bstyle.push_class(ui, l.hud);
-    bctx.push_style(ui, l.small);
-    val pd:  f32             = bctx.px(ui, 6.0);
-    val lh:  f32             = bctx.line_height(ui);
-    val bh:  f32             = lh + bctx.px(ui, 4.0);
-    val gap: f32             = bctx.px(ui, 6.0);
-    val h:   f32             = bh + pd * 2.0;
-    val tw:  f32             = maxf(maxf(bctx.text_width(ui, ZOOM_WIDEST_IN), bctx.text_width(ui, ZOOM_WIDEST_OUT)), bctx.text_width(ui, ?zb[0]));
-    val zw:  f32             = bh * 2.0 + gap * 2.0 + tw + pd * 2.0;
-    val dim: blit.draw.Color = look.colour(theme.TEXT_DIM, 1.0);
-
-    var ov: bov.Overlay = bov.on_rect(area(pt), bov.BOTTOM_LEFT, bov.BOTTOM_LEFT);
-    ov.dx   = bctx.px(ui, 6.0);
-    ov.dy   = 0.0 - bctx.px(ui, 6.0);
-    ov.band = band.BASE;
-    val shown: bov.Shown = bov.begin(ui, "position", ov);
-    val r:     bctx.Area = bw.place(ui, blay.fixed(zw), blay.fixed(h), zw, h);
-    val y:     f32       = r.y0 + pd;
-    val zx:    f32       = r.x0 + pd;
-    var step:  i32       = 0;
-    if (bw.button_at(ui, "-###zoom_out", zx, y, zx + bh, y + bh, false)) { step = -1; }
+    val port: geom.Rect = area(ui, pt);
+    draw.push_clip(?ui.dl, port);
+    fin { draw.pop_clip(?ui.dl); }
+    val body: btext.Font = ui.theme.font;
+    ui.theme.font = l.small;
+    fin { ui.theme.font = body; }
+    val pd:  f32       = 6.0;
+    val bh:  f32       = bctx.line_height(ui) + 4.0;
+    val gap: f32       = 6.0;
+    val h:   f32       = bh + pd * 2.0;
+    val tw:  f32       = geom.max(geom.max(bctx.text_width(ui, ZOOM_WIDEST_IN), bctx.text_width(ui, ZOOM_WIDEST_OUT)), bctx.text_width(ui, ?zb[0]));
+    val zw:  f32       = bh * 2.0 + gap * 2.0 + tw + pd * 2.0;
+    val r:   geom.Rect = geom.rect(port.x + gap, geom.bottom(port) - h - gap, zw, h);
+    panel(ui, r);
+    bctx.push_id(ui, "position");
+    val y:    f32 = r.y + pd;
+    val zx:   f32 = r.x + pd;
+    var step: i32 = 0;
+    layout.put(ui, geom.rect(zx, y, bh, bh));
+    if (button(ui, "-###zoom_out").clicked) { step = -1; }
     val tx: f32 = zx + bh + gap;
-    btext.fit_at(ui, ?zb[0], tx + (tw - bctx.text_width(ui, ?zb[0])) / 2.0, y + (bh - lh) / 2.0, tw, btext.CUT_END, dim);
-    if (bw.button_at(ui, "+###zoom_in", tx + tw + gap, y, tx + tw + gap + bh, y + bh, false)) { step = 1; }
-    bov.end(ui, shown);
+    bctx.label_center(ui, ?zb[0], geom.rect(tx, y, tw, bh), look.colour(theme.TEXT_DIM, 1.0));
+    layout.put(ui, geom.rect(tx + tw + gap, y, bh, bh));
+    if (button(ui, "+###zoom_in").clicked) { step = 1; }
+    bctx.pop_id(ui);
 
     var cx: i64 = 0;
     var cy: i64 = 0;
     if (over) { render.cell_at(cam, mx, my, ?cx, ?cy); }
-    ov.dx = ov.dx + zw + gap;
-    ov.dx = ov.dx + coordinate(ui, "cell_x", ov, "x", cx, over, pd, h) + gap;
-    coordinate(ui, "cell_y", ov, "y", cy, over, pd, h);
-    bctx.pop_style(ui);
-    bstyle.pop(ui);
+    val x: f32 = geom.right(r) + gap;
+    val w: f32 = coordinate(ui, x, r.y, "x", cx, over, pd, h);
+    coordinate(ui, x + w + gap, r.y, "y", cy, over, pd, h);
     ret step;
 }
 
-# one coordinate of the cell under the cursor, its name and value in a box
-# that holds CELL_DIGITS digits and a sign, the value blank when the cursor is
-# off the world
+# a coordinate box, blank off the world and wide enough for a sign and CELL_DIGITS
 # ---
-# ui:   the interface, in the small style
-# key:  the box's key
-# ov:   where the box goes
+# ui:   the interface in the small face
+# x:    left of the box
+# y:    top of the box
 # name: the coordinate's name
 # v:    its value
 # over: the cursor is over the world, so v names a cell
 # pd:   the box's padding
 # h:    the box's height
 # ret:  the box's width
-fun coordinate(ui: *bctx.Context, key: str, ov: bov.Overlay, name: str, v: i64, over: bool, pd: f32, h: f32) f32 {
+fun coordinate(ui: *bctx.Ui, x: f32, y: f32, name: str, v: i64, over: bool, pd: f32, h: f32) f32 {
     var vb: [24]u8;
-    var vn: usize = 0;
-    if (over) { vn = signed(?vb[0], 0, v); }
-    vb[vn] = 0;
-    var wb: [24]u8;
-    var wn: usize = 0;
-    wb[0] = '-';
-    for (wn < CELL_DIGITS || wn + 1 < vn) {
-        wb[wn + 1] = '8';
-        wn         = wn + 1;
-    }
-    wb[wn + 1] = 0;
-    val sp: f32 = bctx.px(ui, 5.0);
-    val w:  f32 = bctx.text_width(ui, name) + sp + bctx.text_width(ui, ?wb[0]) + pd * 2.0;
-
-    val shown: bov.Shown = bov.begin(ui, key, ov);
-    val r:     bctx.Area = bw.place(ui, blay.fixed(w), blay.fixed(h), w, h);
-    val b:     bctx.Area = bctx.Area{x0: r.x0 + pd, y0: r.y0, x1: r.x1 - pd, y1: r.y1};
-    var value: str       = nil;
-    if (over) { value = ?vb[0]; }
-    btext.fit_pair(ui, bov.KIND_OVERLAY, name, string.str_len(name), look.colour(theme.TEXT_FAINT, 1.0), value, look.colour(theme.TEXT_DIM, 1.0), sp, r.y0 + (h - bctx.line_height(ui)) / 2.0, b);
-    bov.end(ui, shown);
+    if (over) { vb[signed(?vb[0], 0, v)] = 0; }
+    val digits: f32 = bctx.text_width(ui, "-") + CELL_DIGITS::f32 * bctx.text_width(ui, "8");
+    val label:  f32 = bctx.text_width(ui, name) + 5.0;
+    val w:      f32 = label + geom.max(digits, bctx.text_width(ui, ?vb[0])) + pd * 2.0;
+    panel(ui, geom.rect(x, y, w, h));
+    look.text_mid(ui, name, x + pd, y, y + h, look.colour(theme.TEXT_FAINT, 1.0));
+    if (over) { look.text_mid(ui, ?vb[0], x + pd + label, y, y + h, look.colour(theme.TEXT_DIM, 1.0)); }
     ret w;
 }
 
@@ -335,24 +331,15 @@ pub fun selection(d: *paint.Paint, a: *app.App, cam: render.Camera, scale: f32) 
 # s:   the text
 # r:   the rect, in screen pixels
 # pt:  the world's port
-pub fun tag(ui: *bctx.Context, l: look.Look, key: str, s: str, r: render.Span, pt: render.Port) {
+pub fun tag(ui: *bctx.Ui, l: look.Look, key: str, s: str, r: render.Span, pt: render.Port) {
     if (r.x1 < pt.x0 || r.x0 > pt.x0 + pt.w || r.y1 < pt.y0 || r.y0 > pt.y0 + pt.h) { ret; }
-    bctx.push_style(ui, l.small);
-    val w:  f32 = minf(bctx.text_width(ui, s), pt.w);
-    val lh: f32 = bctx.line_height(ui);
-    bctx.pop_style(ui);
-    val x:  f32         = maxf(minf(r.x0, pt.x0 + pt.w - w), pt.x0);
-    val y:  f32         = maxf(minf(r.y0 - bctx.px(ui, 4.0) - lh, pt.y0 + pt.h - lh), pt.y0);
-    var ov: bov.Overlay = bov.on_rect(bctx.Area{x0: x, y0: y, x1: x, y1: y}, bov.TOP_LEFT, bov.TOP_LEFT);
-    ov.band = band.BASE;
-    val shown: bov.Shown = bov.begin(ui, key, ov);
-    bctx.push_alpha(ui, 0.9);
-    bctx.push_style(ui, l.small);
-    val box: bctx.Area = bw.place(ui, blay.fixed(w), blay.fixed(lh), w, lh);
-    btext.fit_at(ui, s, box.x0, box.y0, w, btext.CUT_END, look.colour(theme.ACCENT, 1.0));
-    bctx.pop_style(ui);
-    bctx.pop_alpha(ui);
-    bov.end(ui, shown);
+    val port: geom.Rect = area(ui, pt);
+    val w:    f32       = geom.min(btext.width(?ui.text, l.small, ui.scale, s), port.w);
+    val lh:   f32       = btext.height(?ui.text, l.small, ui.scale);
+    val box:  geom.Rect = geom.keep_inside(geom.rect(r.x0 / ui.scale, r.y0 / ui.scale - 4.0 - lh, w, lh), port);
+    draw.push_clip(?ui.dl, port);
+    btext.draw_fit(?ui.text, ?ui.dl, l.small, s, box.x, box.y, w, look.colour(theme.ACCENT, 0.9));
+    draw.pop_clip(?ui.dl);
 }
 
 # the selection's size, just above its top-left corner, kept inside the world's port
@@ -362,7 +349,7 @@ pub fun tag(ui: *bctx.Context, l: look.Look, key: str, s: str, r: render.Span, p
 # a:   application state
 # cam: the camera the world is drawn through
 # pt:  the world's port
-pub fun selection_size(ui: *bctx.Context, l: look.Look, a: *app.App, cam: render.Camera, pt: render.Port) {
+pub fun selection_size(ui: *bctx.Ui, l: look.Look, a: *app.App, cam: render.Camera, pt: render.Port) {
     if (!a.selected) { ret; }
     var b: [64]u8;
     var o: usize = text.buf_u64(?b[0], 0, (a.area.x1 - a.area.x0)::u64);
@@ -372,47 +359,72 @@ pub fun selection_size(ui: *bctx.Context, l: look.Look, a: *app.App, cam: render
     tag(ui, l, "selection", ?b[0], render.span(cam, a.area), pt);
 }
 
-# the flashed message as blit shows it: one keyed toast, replaced in place by
-# each message the application says
+# one replaceable message, copied before the application reuses its buffer
 # ---
-# stack: the toasts, of which the message is the one
-# seen:  the application's told count the stack last took a message at
+# bytes: the text of the message, empty when nothing is showing
+# seen:  the application's told count at the last post
+# until: expiry in ui seconds, zero when held until replaced
 pub rec Messages {
-    stack: btoast.Toasts;
+    bytes: vector.Vector[u8];
     seen:  u32;
+    until: f64;
 }
 
 # start with no message shown
 # ---
 # m: the messages
-# a: allocator behind the toasts' text
+# a: allocator behind the message text
 pub fun messages_init(m: *Messages, a: *allo.Allocator) {
-    btoast.init(?m.stack, a);
-    m.seen = 0;
+    @m = Messages{bytes: vector.init[u8](a)};
 }
 
 # release the messages' text
+# ---
+# m:   the messages
+# ret: any error releasing their storage
 pub fun messages_dnit(m: *Messages) err[allo.Error] {
-    ret btoast.free(?m.stack);
+    ret vector.dnit[u8](?m.bytes);
 }
 
-# the flashed message at the bottom centre of the world, a card in the theme's
-# toast style. a new message replaces the one shown, and a held one stays up
-# until the next replaces it
+# the flashed message at the bottom centre of the world. unlike blit's toast
+# stack it neither cuts long messages nor claims clicks from the world
 # ---
 # ui: the interface
 # m:  the messages
 # a:  application state
 # pt: the world's viewport
-pub fun toast(ui: *bctx.Context, m: *Messages, a: *app.App, pt: render.Port) {
+pub fun toast(ui: *bctx.Ui, m: *Messages, a: *app.App, pt: render.Port) {
     if (a.told != m.seen) {
-        var secs: f64 = app.TOAST_SECONDS;
-        if (a.toast_held) { secs = HELD; }
+        val n: usize = string.str_len(a.toast);
         # a refused copy leaves the message to be posted on the next frame
-        val posted: err[allo.Error] = btoast.post_keyed(?m.stack, MESSAGE, a.toast, secs);
-        if (sel posted.ok) { m.seen = a.told; }
+        val room: res[usize, allo.Error] = vector.ensure[u8](?m.bytes, n);
+        if (sel room.ok) {
+            memory.copy[u8](m.bytes.data, a.toast, n);
+            m.bytes.len = n;
+            m.seen      = a.told;
+            m.until     = 0.0;
+            if (!a.toast_held) { m.until = ui.time + app.TOAST_SECONDS; }
+        }
     }
-    btoast.show_in(ui, "toast", ?m.stack, area(pt), bov.BOTTOM);
+    if (m.until != 0.0 && ui.time >= m.until) { vector.clear[u8](?m.bytes); }
+    if (m.bytes.len == 0)                     { ret; }
+    if (m.until != 0.0)                       { bctx.wake_at(ui, m.until); }
+
+    val port:      geom.Rect = area(ui, pt);
+    val pad:       f32       = look.PAD;
+    val available: f32       = port.w - pad * 2.0;
+    if (available <= 0.0) { ret; }
+    val font: btext.Font = ui.theme.font;
+    val s:    str        = m.bytes.data;
+    val n:    usize      = m.bytes.len;
+    val w:    f32        = geom.min(available, geom.ceil(btext.width_n(?ui.text, font, ui.scale, s, n)) + 1.0);
+    val h:    f32        = btext.lines(?ui.text, font, ui.scale, s, n, w)::f32 * bctx.line_height(ui);
+    val x:    f32        = port.x + (port.w - w) / 2.0;
+    val y:    f32        = geom.max(port.y + pad, geom.bottom(port) - 40.0 - pad - h);
+    draw.push_clip(?ui.dl, port);
+    draw.rect(?ui.dl, geom.expand(geom.rect(x, y, w, h), pad), look.colour(theme.CONTROL, 1.0));
+    btext.draw_wrapped(?ui.text, ?ui.dl, font, s, n, x, y, w, look.colour(theme.TEXT, 1.0));
+    draw.pop_clip(?ui.dl);
 }
 
 # the pool's memory a run paused at its ceiling is offered: twice what it may
@@ -437,7 +449,7 @@ pub fun pool_raise(p: sim.PoolMemory) u64 {
 # a:  application state
 # s:  the world as shown
 # pt: the world's viewport
-pub fun pool_offer(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, pt: render.Port) {
+pub fun pool_offer(ui: *bctx.Ui, l: look.Look, a: *app.App, s: *world.Shown, pt: render.Port) {
     if (world.paused_at(s) != ceiling.POOL) { ret; }
     val next: u64 = pool_raise(world.pool(s));
     if (next == 0) { ret; }
@@ -446,24 +458,19 @@ pub fun pool_offer(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown
     o     = text.buf_grouped(?lb[0], o, next);
     o     = text.buf_str(?lb[0], o, " MiB and run on###pool_raise");
     lb[o] = 0;
-    var ov: bov.Overlay = bov.on_rect(area(pt), bov.TOP, bov.TOP);
-    ov.dy   = bctx.px(ui, HUD_MARGIN);
-    ov.band = band.BASE;
-    bstyle.push_class(ui, l.hud);
-    val shown: bov.Shown = bov.begin(ui, "pool_offer", ov);
-    val pd:    f32       = bctx.px(ui, 6.0);
-    val w:     f32       = bctx.text_width(ui, ?lb[0]) + pd * 4.0;
-    val h:     f32       = bctx.line_height(ui) + pd * 2.0;
-    val r:     bctx.Area = bw.place(ui, blay.fixed(w), blay.fixed(h), w, h);
-    if (bw.button_at(ui, ?lb[0], r.x0, r.y0, r.x1, r.y1, false)) {
+    val port: geom.Rect = area(ui, pt);
+    val w:    f32       = geom.min(bctx.text_width(ui, ?lb[0]) + 24.0, port.w);
+    val h:    f32       = bctx.line_height(ui) + 12.0;
+    draw.push_clip(?ui.dl, port);
+    layout.put(ui, geom.rect(port.x + (port.w - w) / 2.0, port.y + HUD_MARGIN, w, h));
+    if (button(ui, ?lb[0]).clicked) {
         var c: ceiling.Ceilings = world.ceilings(s);
         c.on[ceiling.POOL]    = true;
         c.limit[ceiling.POOL] = next;
         app.submit(a, command.Command.ceilings{c});
         app.submit(a, command.Command.toggle{});
     }
-    bov.end(ui, shown);
-    bstyle.pop(ui);
+    draw.pop_clip(?ui.dl);
 }
 
 # the key reference, over everything; a click anywhere closes it
@@ -472,16 +479,13 @@ pub fun pool_offer(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown
 # a:  application state
 # sw: window width in pixels
 # sh: window height in pixels
-pub fun help(ui: *bctx.Context, a: *app.App, sw: f32, sh: f32) {
+pub fun help(ui: *bctx.Ui, a: *app.App, sw: f32, sh: f32) {
     if (a.help == 0) { ret; }
     # the scrim takes every press over the window, the reference's included
-    var so: bov.Overlay = bov.on_surface(bov.TOP_LEFT);
-    so.order = HELP_ORDER;
-    val scrim: bov.Shown = bov.begin(ui, "scrim", so);
-    val all:   bctx.Area = bw.place(ui, blay.fixed(sw), blay.fixed(sh), sw, sh);
-    val hit:   bint.Hit  = bint.hit(ui, bctx.id_of(ui, "close"), all.x0, all.y0, all.x1, all.y1, binp.BUTTON_LEFT);
-    bctx.quad(ui, all.x0, all.y0, all.x1, all.y1, look.colour(theme.BG, 0.7));
-    bov.end(ui, scrim);
+    val all:   geom.Rect     = geom.rect(0.0, 0.0, sw / ui.scale, sh / ui.scale);
+    val scrim: layer.Layer   = layer.begin(ui, bctx.id(ui, "help"), layer.Order.tooltip{}, all);
+    val hit:   bctx.Response = bctx.interact(ui, bctx.id(ui, "help_close"), all, bctx.Sense{click: true});
+    draw.rect(?ui.dl, all, look.colour(theme.BG, 0.7));
     if (hit.clicked) { a.help = 0; }
 
     var keys: [HELP_ROWS]str;
@@ -496,40 +500,35 @@ pub fun help(ui: *bctx.Context, a: *app.App, sw: f32, sh: f32) {
         if (keys[i][0] == 0 && longer(i, n) < longer(split, n)) { split = i; }
         i = i + 1;
     }
-    var co: bov.Overlay = bov.on_surface(bov.CENTER);
-    co.order = HELP_ORDER + 1;
-    co.keep  = 1;
-    val card: bov.Shown = bov.begin(ui, "keys", co);
     val lh:   f32       = bctx.line_height(ui);
-    val step: f32       = lh + bctx.px(ui, 4.0);
-    val pd:   f32       = bctx.px(ui, 24.0);
-    val kw:   f32       = bctx.px(ui, 120.0);
-    val cw:   f32       = bctx.px(ui, 420.0);
-    val gap:  f32       = bctx.px(ui, 24.0);
+    val step: f32       = lh + 4.0;
+    val pd:   f32       = 24.0;
+    val kw:   f32       = 120.0;
+    val gap:  f32       = 24.0;
+    val cw:   f32       = geom.clamp((all.w - pd * 2.0 - gap) / 2.0, kw, 420.0);
     val rows: usize     = longer(split, n);
     val w:    f32       = pd * 2.0 + cw * 2.0 + gap;
-    val h:    f32       = pd * 2.0 + lh + bctx.px(ui, 8.0) + step * rows::f32;
-    val r:    bctx.Area = bw.place(ui, blay.fixed(w), blay.fixed(h), w, h);
-    bctx.quad(ui, r.x0, r.y0, r.x1, r.y1, look.colour(theme.PANEL, 1.0));
-    bctx.frame(ui, r.x0, r.y0, r.x1, r.y1, 1.0, look.colour(theme.PANEL_EDGE, 1.0));
-    bctx.text_at(ui, "Keys and mouse", r.x0 + pd, r.y0 + pd, look.colour(theme.TEXT, 1.0));
-    val y0: f32 = r.y0 + pd + lh + bctx.px(ui, 8.0);
+    val h:    f32       = pd * 2.0 + lh + 8.0 + step * rows::f32;
+    val r:    geom.Rect = geom.keep_inside(geom.centered(all, w, h), all);
+    panel(ui, r);
+    bctx.label(ui, "Keys and mouse", geom.vec2(r.x + pd, r.y + pd), look.colour(theme.TEXT, 1.0));
+    val y0: f32 = r.y + pd + lh + 8.0;
     i = 0;
     for (i < n) {
-        var x: f32 = r.x0 + pd;
+        var x: f32 = r.x + pd;
         var y: f32 = y0 + i::f32 * step;
         if (i >= split) {
             x = x + cw + gap;
             y = y0 + (i - split)::f32 * step;
         }
-        if (keys[i][0] == 0) { bctx.text_at(ui, what[i], x, y + bctx.px(ui, 4.0), look.colour(theme.TEXT_DIM, 1.0)); }
+        if (keys[i][0] == 0) { bctx.label(ui, what[i], geom.vec2(x, y + 4.0), look.colour(theme.TEXT_DIM, 1.0)); }
         or {
-            bctx.text_at(ui, keys[i], x, y, look.colour(theme.ACCENT, 1.0));
-            blit.text.fit_at(ui, what[i], x + kw, y, cw - kw, blit.text.CUT_END, look.colour(theme.TEXT, 1.0));
+            bctx.label(ui, keys[i], geom.vec2(x, y), look.colour(theme.ACCENT, 1.0));
+            bctx.label_in(ui, what[i], geom.rect(x + kw, y, cw - kw, lh), look.colour(theme.TEXT, 1.0));
         }
         i = i + 1;
     }
-    bov.end(ui, card);
+    layer.end(ui, scrim);
 }
 
 # the longer of two columns of n rows split at row k
@@ -593,59 +592,80 @@ fun row(keys: *str, what: *str, n: usize, k: str, w: str) usize {
     ret n + 1;
 }
 
-# the flashed message over a world filling the surface
+# compare the actual glyphs drawn to the right of a device x with a line of
+# text. the test ui uses the built-in face, where glyph ids are codepoints
+# ---
+# ui:   the finished frame
+# font: the face the text uses
+# x:    left edge of the region in device pixels
+# s:    expected ascii text, spaces have no quad
+# ret:  the frame drew exactly those glyphs in order
 #[testing]
-rec ToastProbe {
-    m: Messages;
-    a: *app.App;
+fun shows(ui: *bctx.Ui, font: btext.Font, x: f32, s: str) bool {
+    val n: usize = draw.quad_count(?ui.dl);
+    var q: usize = 0;
+    var i: usize = 0;
+    for (q < n) {
+        val glyph: prim.Quad = draw.quads(?ui.dl)[q];
+        if (glyph.x0 >= x) {
+            for (s[i] == ' ') { i = i + 1; }
+            if (s[i] == 0) { ret false; }
+            val want: btext.Placed = btext.place(?ui.text, font, ui.scale, s[i]::u32);
+            if (glyph.tl != want.tl || glyph.br != want.br) { ret false; }
+            i = i + 1;
+        }
+        q = q + 1;
+    }
+    ret s[i] == 0;
 }
 
+# draw a message over a world filling the surface
+# ---
+# ui:  the interface
+# m:   the messages
+# a:   application state
+# now: the frame's time in seconds
 #[testing]
-fun toast_ui(ui: *bctx.Context, user: ptr) {
-    val tp: *ToastProbe = user::*ToastProbe;
-    toast(ui, ?tp.m, tp.a, render.Port{x0: 0.0, y0: 0.0, w: 400.0, h: 300.0});
-}
-
-# whether the surface shows the message s and no other
-#[testing]
-fun shows(d: *blit.driver.Driver, tp: *ToastProbe, s: str) bool {
-    ret btoast.count(?tp.m.stack) == 1 && string.str_equals(blit.driver.text_in(d, 0.0, 0.0, 400.0, 300.0), s);
+fun toast_frame(ui: *bctx.Ui, m: *Messages, a: *app.App, now: f64) {
+    bctx.begin(ui, io.Input{time: now}, 400.0, 300.0);
+    toast(ui, m, a, render.Port{w: 400.0, h: 300.0});
+    bctx.end(ui);
 }
 
 test toast__a_message_replaces_the_last_and_a_held_one_waits_for_the_next {
     var al:   allo.Allocator;
     val made: err[allo.Error] = page.make(?al);
     if (sel made.err) { ret 1; }
+    var ui:     bctx.Ui;
+    val opened: err[allo.Error] = bctx.init(?ui, ?al);
+    if (sel opened.err) { ret 1; }
+    look.apply(?ui);
     var a: app.App;
     app.init(?a);
-    var tp: ToastProbe;
-    tp.a = ?a;
-    messages_init(?tp.m, ?al);
-    var d:  blit.driver.Driver;
-    val di: err[allo.Error] = blit.driver.init(?d, ?al, 400.0, 300.0, toast_ui, (?tp)::ptr);
-    if (sel di.err) { ret 1; }
-    look.apply(?d.ctx);
+    var m: Messages;
+    messages_init(?m, ?al);
 
     app.say(?a, "bounds removed");
-    blit.driver.steps(?d, 2);
-    if (!shows(?d, ?tp, "bounds removed")) { ret 2; }
+    toast_frame(?ui, ?m, ?a, 0.0);
+    if (!shows(?ui, ui.theme.font, 0.0, "bounds removed")) { ret 2; }
 
     # the running identification replaces it, and stays past a message's time
     app.say(?a, app.IDENTIFYING);
     a.toast_held = true;
-    blit.driver.steps(?d, 240);
-    if (!shows(?d, ?tp, app.IDENTIFYING)) { ret 3; }
+    toast_frame(?ui, ?m, ?a, 0.1);
+    toast_frame(?ui, ?m, ?a, 4.1);
+    if (!shows(?ui, ui.theme.font, 0.0, app.IDENTIFYING)) { ret 3; }
 
     # until its result replaces it, which goes in its own time
     app.say(?a, "selection: a glider");
-    blit.driver.steps(?d, 2);
-    if (!shows(?d, ?tp, "selection: a glider")) { ret 4; }
-    blit.driver.steps(?d, 240);
-    if (btoast.count(?tp.m.stack) != 0) { ret 5; }
+    toast_frame(?ui, ?m, ?a, 4.2);
+    if (!shows(?ui, ui.theme.font, 0.0, "selection: a glider")) { ret 4; }
+    toast_frame(?ui, ?m, ?a, 8.2);
+    if (m.bytes.len != 0 || draw.prim_count(?ui.dl) != 0) { ret 5; }
 
-    val freed: err[allo.Error] = blit.driver.free(?d);
+    val freed: err[allo.Error] = bctx.free(?ui);
     if (sel freed.err) { ret 1; }
-    val dropped: err[allo.Error] = messages_dnit(?tp.m);
+    val dropped: err[allo.Error] = messages_dnit(?m);
     if (sel dropped.err) { ret 1; }
     ret 0;
 }
@@ -660,86 +680,98 @@ test pool_raise__doubles_the_pool_until_the_device_holds_no_more {
     ret 0;
 }
 
-# the world filling the surface, with the cell under the cursor and the zoom
+# draw one frame at double scale with the world's claim under the buttons
+# ---
+# ui:       the interface
+# l:        cellar's look
+# mouse:    pointer in device pixels
+# pressed:  buttons pressed this frame
+# released: buttons released this frame
+# ret:      the zoom step
 #[testing]
-rec PositionProbe {
-    l:    look.Look;
-    cam:  render.Camera;
-    pt:   render.Port;
-    step: i32;
+fun position_frame(ui: *bctx.Ui, l: look.Look, mouse: geom.Vec2, pressed: u8, released: u8) i32 {
+    val pt:  render.Port   = render.Port{w: 1200.0, h: 600.0};
+    val cam: render.Camera = render.Camera{ppc: 2.0, sw: pt.w, sh: pt.h};
+    val in:  io.Input      = io.Input{time: ui.time + 0.016, present: true, mouse: mouse, pressed: pressed, down: pressed, released: released};
+    bctx.begin(ui, in, pt.w, pt.h);
+    val w:    bctx.Response = bctx.interact(ui, bctx.id(ui, "world"), ui.screen, bctx.Sense{click: true});
+    val step: i32           = position(ui, l, cam, pt, w.hovered, mouse.x, mouse.y);
+    bctx.end(ui);
+    ret step;
 }
 
+# find a button's input rect in the finished frame
+# ---
+# ui:  the interface
+# id:  the button's id
+# ret: its rect in logical pixels, empty when absent
 #[testing]
-fun position_ui(ui: *bctx.Context, user: ptr) {
-    val pp: *PositionProbe = user::*PositionProbe;
-    val pt: render.Port    = pp.pt;
-    val w:  bint.Hit       = bint.hit(ui, bctx.id_of(ui, "world"), pt.x0, pt.y0, pt.x0 + pt.w, pt.y0 + pt.h, binp.BUTTON_LEFT);
-    val s:  i32            = position(ui, pp.l, pp.cam, pt, w.hot, w.mx, w.my);
-    if (s != 0) { pp.step = s; }
+fun rect_of(ui: *bctx.Ui, id: u64) geom.Rect {
+    var i: usize = 0;
+    for (i < ui.claims.len) {
+        if (ui.claims.data[i].id == id) { ret ui.claims.data[i].rect; }
+        i = i + 1;
+    }
+    ret geom.Rect{};
 }
 
-# the rect the last frame drew a widget in, empty when it was not drawn
+# whether a button still claims a rect
+# ---
+# ui:  the interface
+# id:  the button's id
+# r:   the expected rect
+# ret: the claim matches the rect
 #[testing]
-fun rect_of(d: *blit.driver.Driver, id: u64) bctx.Area {
-    val r: opt[bctx.Area] = blit.driver.rect(d, id);
-    if (sel r.some) { ret r.some; }
-    ret bctx.Area{x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0};
-}
-
-# whether a widget was drawn in the rect r
-#[testing]
-fun drawn_in(d: *blit.driver.Driver, id: u64, r: bctx.Area) bool {
-    val a: bctx.Area = rect_of(d, id);
-    ret r.x1 > r.x0 && a.x0 == r.x0 && a.y0 == r.y0 && a.x1 == r.x1 && a.y1 == r.y1;
+fun drawn_in(ui: *bctx.Ui, id: u64, r: geom.Rect) bool {
+    val a: geom.Rect = rect_of(ui, id);
+    ret a.x == r.x && a.y == r.y && a.w == r.w && a.h == r.h;
 }
 
 test position__the_zoom_holds_still_under_the_cursor_and_the_cell_reads_beside_it {
     var al:   allo.Allocator;
     val made: err[allo.Error] = page.make(?al);
     if (sel made.err) { ret 1; }
-    var pp: PositionProbe;
-    pp.pt   = render.Port{x0: 0.0, y0: 0.0, w: 600.0, h: 300.0};
-    pp.cam  = render.Camera{x: 0.0, y: 0.0, ppc: 1.0, x0: 0.0, y0: 0.0, sw: 600.0, sh: 300.0};
-    pp.step = 0;
-    var d:  blit.driver.Driver;
-    val di: err[allo.Error] = blit.driver.init(?d, ?al, 600.0, 300.0, position_ui, (?pp)::ptr);
-    if (sel di.err) { ret 1; }
-    val l: opt[look.Look] = look.apply(?d.ctx);
-    if (sel l.none) { ret 1; }
-    pp.l = l.some;
+    var ui:     bctx.Ui;
+    val opened: err[allo.Error] = bctx.init(?ui, ?al);
+    if (sel opened.err) { ret 1; }
+    bctx.set_scale(?ui, 2.0);
+    val l: look.Look = look.apply(?ui);
 
-    # with the cursor over the world, the cell under it reads right of the zoom
-    blit.driver.move(?d, 590.0, 10.0);
-    blit.driver.steps(?d, 2);
-    val out: u64       = blit.driver.find(?d, "position/-###zoom_out");
-    val inn: u64       = blit.driver.find(?d, "position/+###zoom_in");
-    val ro:  bctx.Area = rect_of(?d, out);
-    val zr:  bctx.Area = rect_of(?d, inn);
-    if (ro.x1 <= ro.x0 || zr.x1 <= zr.x0)                                                               { ret 2; }
-    if (!string.str_equals(blit.driver.text_in(?d, zr.x1, zr.y0 - 20.0, 600.0, 300.0), "x 290 y -140")) { ret 3; }
+    # resolve the world's claim on the second frame
+    position_frame(?ui, l, geom.vec2(1180.0, 20.0), 0, 0);
+    position_frame(?ui, l, geom.vec2(1180.0, 20.0), 0, 0);
+    bctx.push_id(?ui, "position");
+    val out: u64 = bctx.id(?ui, "zoom_out");
+    val inn: u64 = bctx.id(?ui, "zoom_in");
+    bctx.pop_id(?ui);
+    val ro: geom.Rect = rect_of(?ui, out);
+    val zr: geom.Rect = rect_of(?ui, inn);
+    if (geom.empty(ro) || geom.empty(zr)) { ret 2; }
+    val right: f32 = geom.right(zr) * ui.scale;
+    if (!shows(?ui, l.small, right, "x 290 y -140")) { ret 3; }
 
     # the cursor on a zoom button holds it in place frame after frame
-    if (!blit.driver.hover(?d, out)) { ret 4; }
-    var i: usize = 0;
+    val minus: geom.Vec2 = geom.vec2(geom.center(ro).x * ui.scale, geom.center(ro).y * ui.scale);
+    val plus:  geom.Vec2 = geom.vec2(geom.center(zr).x * ui.scale, geom.center(zr).y * ui.scale);
+    var i:     usize     = 0;
     for (i < 8) {
-        blit.driver.step(?d);
-        if (!drawn_in(?d, out, ro))    { ret 6; }
-        if (!blit.driver.hot(?d, out)) { ret 7; }
+        position_frame(?ui, l, minus, 0, 0);
+        if (!drawn_in(?ui, out, ro)) { ret 6; }
+        if (ui.hover != out)         { ret 7; }
         i = i + 1;
     }
-    blit.driver.press(?d, binp.BUTTON_LEFT);
-    blit.driver.release(?d, binp.BUTTON_LEFT);
-    if (pp.step != -1)               { ret 8; }
-    if (!blit.driver.click(?d, inn)) { ret 9; }
-    if (pp.step != 1)                { ret 10; }
+    if (!shows(?ui, l.small, right, "x y"))                     { ret 4; }
+    if (position_frame(?ui, l, minus, io.BUTTON_LEFT, 0) != 0)  { ret 5; }
+    if (position_frame(?ui, l, minus, 0, io.BUTTON_LEFT) != -1) { ret 8; }
+    if (position_frame(?ui, l, plus, io.BUTTON_LEFT, 0) != 0)   { ret 9; }
+    if (position_frame(?ui, l, plus, 0, io.BUTTON_LEFT) != 1)   { ret 10; }
 
-    # a cell of fewer digits moves neither the zoom nor the cell's boxes
-    blit.driver.move(?d, 305.0, 152.0);
-    blit.driver.steps(?d, 2);
-    if (!drawn_in(?d, inn, zr))                                                                    { ret 11; }
-    if (!string.str_equals(blit.driver.text_in(?d, zr.x1, zr.y0 - 20.0, 600.0, 300.0), "x 5 y 2")) { ret 12; }
+    # a cell of fewer digits leaves the zoom where it was
+    position_frame(?ui, l, geom.vec2(610.0, 304.0), 0, 0);
+    if (!drawn_in(?ui, inn, zr))                { ret 11; }
+    if (!shows(?ui, l.small, right, "x 5 y 2")) { ret 12; }
 
-    val freed: err[allo.Error] = blit.driver.free(?d);
+    val freed: err[allo.Error] = bctx.free(?ui);
     if (sel freed.err) { ret 1; }
     ret 0;
 }

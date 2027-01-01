@@ -23,7 +23,8 @@
 # a dock space at either side, so a version 7 layout is not read. version 9
 # keeps the pool's ceiling in MiB of memory, where versions 6 to 8 kept it in
 # chunks, which are read as the memory they stand for
-# (cellar.ceiling pool_of_chunks). version 10 added the window line.
+# (cellar.ceiling pool_of_chunks). version 10 added the window line. version
+# 11 replaces the text layout with a binary blit layout.
 #
 # the engine line is "<engine> <exponent>" after the rule line: the engine
 # chosen, cpu, gpu or hashlife, and HashLife's step exponent. a file without it
@@ -46,10 +47,9 @@
 # reads it alone.
 #
 # the rest of the file after the window line is the panels' layout, blit's
-# store document as cellar.panel keeps it. a file before version 8 has none
-# this version reads, so the panels open in the default layout. the first line's five slots after
-# the panel flag held which sections of the old side panel were expanded, and
-# are written as 0 and skipped.
+# binary data as cellar.panel keeps it. earlier files keep their settings but
+# open with the default layout. the five slots after the panel flag held which
+# sections of the old side panel were expanded, and are written as 0 and skipped.
 
 use win: boom.window;
 use cellar.app;
@@ -69,6 +69,7 @@ use std.collections.vector;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
+use std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -79,8 +80,8 @@ use std.types.size.usize;
 use std.types.string;
 use std.types.string.str;
 
-# settings-format version written; versions 1 to 9 are still read
-val VERSION: u64 = 10;
+# settings-format version written; versions 1 to 10 are still read
+val VERSION: u64 = 11;
 # the last version that kept the rule as a weighted kernel's integers
 val KERNEL_INTS: usize = 3;
 # the first version with the selection line
@@ -89,12 +90,12 @@ val SEL_LINE: usize = 3;
 val ENGINE_LINE: usize = 5;
 # the first version with the ceilings line
 val CEILING_LINE: usize = 6;
-# the first version with the layout this version reads
-val LAYOUT: usize = 8;
 # the first version keeping the pool's ceiling in MiB
 val POOL_MIB: usize = 9;
 # the first version with the window line
 val WINDOW_LINE: usize = 10;
+# the first version with the binary layout
+val LAYOUT: usize = 11;
 
 # the client size a window opens at without a saved one
 pub val DEFAULT_WIDTH:  i32 = 1280;
@@ -343,13 +344,9 @@ pub fun save(a: *allo.Allocator, ap: *app.App, s: *sim.Sim, f: Frame, path: str)
     o          = wr_int(buf, o, f.placement.width::i64);
     o          = wr_int(buf, o, f.placement.height::i64);
     buf[o - 1] = '\n';
-    # the layout runs to the end of the file, without its NUL
-    var l: usize = 0;
-    for (l + 1 < ap.layout.len) {
-        buf[o] = ap.layout.data[l];
-        o      = o + 1;
-        l      = l + 1;
-    }
+    # the binary layout runs to the end of the file
+    if (ap.layout.len > 0) { memory.copy[u8](?buf[o], ap.layout.data, ap.layout.len); }
+    o = o + ap.layout.len;
 
     val wrote: err[fs.FsError] = fs.write_bytes(path, buf, o, persist.FILE_MODE);
     allo.deallocate[u8](a, buf, cap);
@@ -806,10 +803,12 @@ fun write_v2(path: str, sel_idx: u64) bool {
 # rewrite the settings file in old as an older version's, which has no window
 # line, and write it to path
 fun as_older(a: *allo.Allocator, old: *Vector[u8], path: str, version: u8) bool {
-    if (old.data[0] != '1' || old.data[1] != '0' || old.data[2] != ' ') { ret false; }
+    var i: usize = 0;
+    for (i < old.len && old.data[i] != ' ') { i = i + 1; }
+    if (i == old.len) { ret false; }
+    i = i + 1;
     var out:   Vector[u8]             = vector.init[u8](a);
     var lines: usize                  = 0;
-    var i:     usize                  = 3;
     val pv:    res[usize, allo.Error] = vector.push[u8](?out, version);
     val ps:    res[usize, allo.Error] = vector.push[u8](?out, ' ');
     var ok:    bool                   = !(sel pv.err) && !(sel ps.err);
@@ -1061,13 +1060,13 @@ test load__reads_every_version {
     c.limit[ceiling.POOL] = 0;
     sim.set_ceilings(?s, c);
 
-    # version 8 keeps the layout after the ceilings, and an older file has none
-    val doc: str = "[window.12]\nx = 4.0\n\n[docked.12]\nnode = 3\n";
-    if (!app.keep_layout(?ap, doc::*u8, string.str_len(doc))) { ret 76; }
-    if (!saves_ok(?a, ?ap, ?s, path))                         { ret 77; }
+    # the binary layout keeps embedded NULs and newlines
+    val doc: [_]u8 = "BLIT\0\0\n\0xy";
+    if (!app.keep_layout(?ap, ?doc[0], $length_of(doc))) { ret 76; }
+    if (!saves_ok(?a, ?ap, ?s, path))                    { ret 77; }
     app.keep_layout(?ap, nil, 0);
-    if (!loads_ok(?a, ?ap, ?s, path) || ap.layout.len != string.str_len(doc) + 1) { ret 78; }
-    if (!string.str_equals(ap.layout.data::str, doc))                             { ret 79; }
+    if (!loads_ok(?a, ?ap, ?s, path) || ap.layout.len != $length_of(doc)) { ret 78; }
+    if (!memory.equal[u8](ap.layout.data, ?doc[0], ap.layout.len))        { ret 79; }
     got = sim.ceilings(?s);
     if (got.limit[ceiling.POPULATION] != 12345) { ret 80; }
     val w6: err[fs.FsError] = fs.write_bytes(path, odd::*u8, string.str_len(odd), persist.FILE_MODE);
@@ -1078,6 +1077,15 @@ test load__reads_every_version {
     val w7: err[fs.FsError] = fs.write_bytes(path, v7::*u8, string.str_len(v7), persist.FILE_MODE);
     if (sel w7.err)                                         { ret 84; }
     if (!loads_ok(?a, ?ap, ?s, path) || ap.layout.len != 0) { ret 85; }
+
+    # a version 10 file keeps its settings but not its text layout
+    val v10: str             = "10 120 0 0 0 0 2 0 0 95 212 160 1 0 0 0 0 0 0\ncustom\nlife B3/S23\ncpu 0\n1 4321 1 500\n0 0 0 0 900 600\n[dock.1]\nroot = 2\n";
+    val w10: err[fs.FsError] = fs.write_bytes(path, v10::*u8, string.str_len(v10), persist.FILE_MODE);
+    if (sel w10.err || !loads_ok(?a, ?ap, ?s, path))                              { ret 86; }
+    if (ap.layout.len != 0 || sim.ceilings(?s).limit[ceiling.POPULATION] != 4321) { ret 87; }
+    var frame:  Frame              = default_frame();
+    val loaded: err[persist.Error] = load_frame(?a, path, ?frame);
+    if (sel loaded.err || frame.placement.width != 900 || frame.placement.height != 600) { ret 88; }
 
     fs.remove_file(path);
     app.dnit(?ap);
@@ -1103,8 +1111,8 @@ test load_frame__round_trips_the_window_and_reads_older_files_as_the_default {
     f.placement.position = opt[win.WindowPosition].some{win.WindowPosition{x: -40, y: 25}};
     f.placement.width    = 900;
     f.placement.height   = 600;
-    val doc: str = "[window.12]\nx = 4.0\n";
-    if (!app.keep_layout(?ap, doc::*u8, string.str_len(doc))) { ret 2; }
+    val doc: [_]u8 = "BLIT\0\0\0\0";
+    if (!app.keep_layout(?ap, ?doc[0], $length_of(doc))) { ret 2; }
     val saved: err[persist.Error] = save(?a, ?ap, ?s, f, path);
     if (sel saved.err) { ret 3; }
     var got:  Frame              = default_frame();
@@ -1115,7 +1123,7 @@ test load_frame__round_trips_the_window_and_reads_older_files_as_the_default {
     if (got.placement.width != 900 || got.placement.height != 600)                   { ret 7; }
     # the window line does not disturb the layout after it
     app.keep_layout(?ap, nil, 0);
-    if (!loads_ok(?a, ?ap, ?s, path) || !string.str_equals(ap.layout.data::str, doc)) { ret 8; }
+    if (!loads_ok(?a, ?ap, ?s, path) || ap.layout.len != $length_of(doc) || !memory.equal[u8](ap.layout.data, ?doc[0], ap.layout.len)) { ret 8; }
 
     # a platform without a position saves none
     f.placement.position = opt[win.WindowPosition].none{};

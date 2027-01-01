@@ -5,20 +5,24 @@
 # pages read the world only through what it shows (world.Shown), and change it
 # only through commands.
 
-use bctx: blit.context;
-use binp: blit.input;
-use bint: blit.interact;
-use blay: blit.layout;
-use blit.lib.blit;
-use blist: blit.list;
-use bst:   blit.state;
-use bw:    blit.widget;
+use blit.core.color;
+use blit.core.draw;
+use blit.core.geom;
+use blit.core.id;
+use blit.core.io;
+use blit.core.layout;
+use btext: blit.core.text;
+use bui:   blit.core.ui;
+use bw:    blit.widgets;
+use blit.widgets.field;
+use blit.widgets.paint;
 use cellar.app;
 use cellar.arrange;
 use cellar.bounds;
 use cellar.ceiling;
 use cellar.command;
 use cellar.device;
+use cellar.entry;
 use cellar.format;
 use cellar.gesture;
 use cellar.history;
@@ -47,12 +51,13 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_equals;
 
 # the walls: what the wall tool draws with and what its walls hold, a
 # gesture, dead walls or ones holding the pen's state (a value under a
 # continuous rule, alive under any other) and the brush's radius. a choice
 # here takes the wall tool up, and how to draw shows while it is the tool
-fun walls_section(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+fun walls_section(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     val up: bool = a.tool == app.TOOL_WALL;
     look.tool_heading(ui, l, "Draw walls", "L", up);
     var kinds: [gesture.COUNT]str;
@@ -71,19 +76,10 @@ fun walls_section(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown)
     var holds: [2]str;
     holds[0] = "Dead";
     holds[1] = "Live";
-    if (rules.caps(world.rule(s)).continuous) { holds[1] = "Value"; }
-    var kind: usize = a.wall_kind;
-    bctx.push_id_str(ui, "holds");
-    if (bw.segmented(ui, ?holds[0], 2, ?kind)) {
-        a.wall_kind = kind;
-        app.pick_tool(a, app.TOOL_WALL);
-    }
-    bctx.pop_id(ui);
+    if (rules.caps(world.rule(s)).continuous)                 { holds[1] = "Value"; }
+    if (bw.segmented(ui, ?holds[0], 2, ?a.wall_kind).changed) { app.pick_tool(a, app.TOOL_WALL); }
     if (a.walls.kind == gesture.FREEHAND) {
-        var rd: [24]u8;
-        val o:  usize = text.buf_u64(?rd[0], 0, (a.walls.radius + 0.5)::u64);
-        rd[o] = 0;
-        bw.slider(ui, "Brush radius###wall radius", ?rd[0], ?a.walls.radius, 0.0, gesture.RADIUS_MAX);
+        bw.slider(ui, "Brush radius###wall radius", ?a.walls.radius, bw.Range{lo: 0.0, hi: gesture.RADIUS_MAX, step: 1.0});
     }
     if (!up)                             { ret; }
     if (a.walls.kind == gesture.POLYGON) { look.note(ui, l, "Click each corner, then the first or enter to close it; the eraser takes walls away"); }
@@ -98,7 +94,7 @@ pub fun wall_lit(a: *app.App) usize {
 }
 
 # randomize: what it fills, how wide and how dense, and clearing the world
-fun fill_section(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+fun fill_section(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     look.tool_heading(ui, l, "Randomize", "R", false);
     var targets: [app.FILL_COUNT]str;
     targets[app.FILL_SQUARE]    = "Square";
@@ -125,20 +121,15 @@ fun fill_section(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) 
     if (a.fill_target == app.FILL_GRID)      { look.note(ui, l, "Fills the whole of a bounded grid, or every region of the boundary"); }
     if (a.fill_target == app.FILL_REGION)    { region_picker(ui, l, a, s); }
     if (a.fill_target == app.FILL_SELECTION) { look.note(ui, l, "Fills the selection and leaves the rest"); }
-    var pct: f32   = a.fill_density * 100.0;
-    var rd:  [16]u8;
-    val o:   usize = text.buf_u64(?rd[0], 0, (pct + 0.5)::u64);
-    rd[o]     = '%';
-    rd[o + 1] = 0;
-    if (bw.slider(ui, "Density", ?rd[0], ?pct, 1.0, 100.0)) { a.fill_density = pct / 100.0; }
-    var acts: [2]str;
-    acts[0] = "Randomize";
-    acts[1] = "Clear world";
-    val act: usize = bw.buttons(ui, ?acts[0], 2);
-    look.key_tip(ui, acts[0], "R");
-    look.key_tip(ui, acts[1], "C");
-    if (act == 0) { app.randomize(a); }
-    if (act == 1) { app.submit(a, command.Command.clear{}); }
+    var pct: f32 = a.fill_density * 100.0;
+    if (bw.slider(ui, "Density (%)", ?pct, bw.Range{lo: 1.0, hi: 100.0}).changed) { a.fill_density = pct / 100.0; }
+
+    layout.grid(ui, 2);
+    if (bw.button(ui, "Randomize").clicked) { app.randomize(a); }
+    look.key_tip(ui, "Randomize", "R");
+    if (bw.button(ui, "Clear world").clicked) { app.submit(a, command.Command.clear{}); }
+    look.key_tip(ui, "Clear world", "C");
+    layout.end(ui);
 }
 
 # the title of a section of the world panel
@@ -149,7 +140,7 @@ fun section_title(k: usize) str {
 }
 
 # draw a section's content
-fun section_body(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, k: usize) {
+fun section_body(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown, k: usize) {
     if (k == app.SECTION_SHAPE) {
         bounds.summary(ui, l, a, s);
         bounds.topology_choice(ui, l, a, s);
@@ -182,53 +173,57 @@ val VERSION: str = $mach.project.version;
 # a:  application state
 # s:  the world as shown, whose rule gives the grid
 # at: where each section's heading lies below the panel's top, as drawn
-pub fun world_page(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown, at: *f32) {
-    val top: f32   = bw.avail(ui).y0;
+pub fun world_page(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown, at: *f32) {
+    val top: f32   = layout.avail(ui).y;
     var k:   usize = 0;
     for (k < app.WORLD_SECTIONS) {
-        at[k] = bw.avail(ui).y0 - top;
-        val sec: bw.Section = bw.begin_section(ui, section_title(k), ?a.world_open[k]);
-        if (sec.body) { section_body(ui, l, a, s, k); }
-        bw.end_section(ui, sec);
+        # the app owns the fold so a tool shortcut can open its section
+        val title: str       = section_title(k);
+        val r:     geom.Rect = layout.next(ui, layout.fill(), layout.px(ui.theme.unit));
+        at[k] = r.y - top;
+        val hit: bui.Response = bui.interact(ui, bui.id(ui, title), r, bui.Sense{click: true, key: true});
+        if (hit.clicked) { a.world_open[k] = (a.world_open[k] == 0)::u8; }
+        val open: bool      = a.world_open[k] != 0;
+        var dir:  paint.Dir = paint.Dir.right{};
+        if (open) { dir = paint.Dir.down{}; }
+        paint.control(ui, r, hit);
+        paint.chevron(ui, geom.center(paint.cell(ui, r)), paint.margin(ui) * 2.0, dir, ui.theme.text);
+        bui.label_in(ui, title, geom.rect(r.x + r.h, r.y, r.w - r.h, r.h), ui.theme.text);
+        if (open) { section_body(ui, l, a, s, k); }
         k = k + 1;
     }
 }
 
 # choosing the boundary region a fill fills: a click on it in the world
-fun region_picker(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+fun region_picker(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     if (s.regions.n == 0) {
         look.note(ui, l, "The world has no boundary to hold a region");
         ret;
     }
-    var on: u8 = 0;
-    if (a.picking)                                         { on = 1; }
-    if (bw.toggle(ui, "Click a region to choose it", ?on)) { a.picking = on != 0; }
-    if (sel s.regions.chosen.some)                         { look.note(ui, l, "Fills the region chosen, which F frames"); }
-    or                                                     { look.note(ui, l, "No region is chosen"); }
+    bw.toggle(ui, "Click a region to choose it", ?a.picking);
+    if (sel s.regions.chosen.some) { look.note(ui, l, "Fills the region chosen, which F frames"); }
+    or                             { look.note(ui, l, "No region is chosen"); }
 }
 
 # the solid colours as swatches across the column, the chosen one framed
-fun swatches(ui: *bctx.Context, a: *app.App) {
-    val n:  usize     = theme.SWATCH_COUNT;
-    val av: bctx.Area = bw.avail(ui);
-    val g:  f32       = bctx.px(ui, 4.0);
-    val sz: f32       = (av.x1 - av.x0 - g * (n - 1)::f32) / n::f32;
-    val r:  bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(sz), 0.0, sz);
-    val t:  f32       = bctx.px(ui, 2.0);
-    val in: f32       = bctx.px(ui, 4.0);
-    var i:  usize     = 0;
+fun swatches(ui: *bui.Ui, a: *app.App) {
+    val n:   usize     = theme.SWATCH_COUNT;
+    val gap: f32       = 4.0;
+    val sz:  f32       = geom.max(0.0, (layout.avail(ui).w - gap * (n - 1)::f32) / n::f32);
+    val row: geom.Rect = layout.next(ui, layout.fill(), layout.px(sz));
+    bui.push_id(ui, "swatches");
+    var i: usize = 0;
     for (i < n) {
-        val x0: f32 = r.x0 + i::f32 * (sz + g);
-        bctx.push_id_int(ui, i::u64);
-        val h: bint.Hit = bint.hit(ui, bctx.id_of(ui, "swatch"), x0, r.y0, x0 + sz, r.y0 + sz, binp.BUTTON_LEFT);
-        bctx.pop_id(ui);
-        val c: u32 = theme.swatch(i);
-        if (c == a.solid) { bctx.frame(ui, x0, r.y0, x0 + sz, r.y0 + sz, t, look.colour(theme.TEXT, 1.0)); }
-        or (h.hot)        { bctx.frame(ui, x0, r.y0, x0 + sz, r.y0 + sz, t, look.colour(theme.TEXT_DIM, 1.0)); }
-        bctx.quad(ui, x0 + in, r.y0 + in, x0 + sz - in, r.y0 + sz - in, look.colour(c, 1.0));
-        if (h.clicked) { a.solid = c; }
+        val r:   geom.Rect    = geom.rect(row.x + i::f32 * (sz + gap), row.y, sz, sz);
+        val hit: bui.Response = bui.interact(ui, bui.id_int(ui, i::u64), r, bui.Sense{click: true, key: true});
+        val c:   u32          = theme.swatch(i);
+        if (hit.clicked)  { a.solid = c; }
+        if (c == a.solid) { draw.stroke(?ui.dl, r, geom.Radii{}, 2.0, look.colour(theme.TEXT, 1.0)); }
+        or (hit.hovered)  { draw.stroke(?ui.dl, r, geom.Radii{}, 2.0, look.colour(theme.TEXT_DIM, 1.0)); }
+        draw.rect(?ui.dl, geom.inset(r, 4.0), look.colour(c, 1.0));
         i = i + 1;
     }
+    bui.pop_id(ui);
 }
 
 # the view panel: the colour mode, the solid colour, grid lines and framing
@@ -237,7 +232,7 @@ fun swatches(ui: *bctx.Context, a: *app.App) {
 # l:  cellar's look
 # a:  application state
 # s:  the world as shown, whose engine says which colour modes it keeps
-pub fun view_page(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+pub fun view_page(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     # the colour modes are what the engine keeps: trails need heat and age needs age
     val c:     sim.Caps = world.caps(s);
     val solid: bool     = a.mode == render.MODE_SOLID::usize || !c.heat || !c.age;
@@ -251,35 +246,34 @@ pub fun view_page(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown)
     }
     or         { look.note(ui, l, "HashLife keeps no heat or age, so draws solid"); }
     if (solid) { swatches(ui, a); }
-    bw.toggle(ui, "Grid lines", ?a.gutter);
+    var grid: bool = a.gutter != 0;
+    if (bw.toggle(ui, "Grid lines", ?grid).changed) { a.gutter = grid::u8; }
     look.key_tip(ui, "Grid lines", "G");
-    if (bw.button(ui, "Frame the fill")) { app.frame_area(a, ?s.rule.grid, s.regions.whole, s.regions.chosen); }
+    if (bw.button(ui, "Frame the fill").clicked) { app.frame_area(a, ?s.rule.grid, s.regions.whole, s.regions.chosen); }
     look.key_tip(ui, "Frame the fill", "F");
 }
 
 # the population over the recent samples, each held until the generation of
 # the next, and scaled so the largest fills the height, with the peak below it
-fun graph(ui: *bctx.Context, l: look.Look, s: *world.Shown) {
-    val h:  *history.History = world.recent(s);
-    val gh: f32              = bctx.px(ui, GRAPH);
-    val r:  bctx.Area        = bw.place(ui, blay.fill(1.0), blay.fixed(gh), 0.0, gh);
-    bctx.quad(ui, r.x0, r.y0, r.x1, r.y1, look.colour(theme.WORLD, 1.0));
-    val peak: u64 = history.peak(h);
-    val pad:  f32 = bctx.px(ui, 4.0);
+fun graph(ui: *bui.Ui, l: look.Look, s: *world.Shown) {
+    val h: *history.History = world.recent(s);
+    val r: geom.Rect        = layout.next(ui, layout.fill(), layout.px(GRAPH));
+    draw.rect(?ui.dl, r, look.colour(theme.WORLD, 1.0));
+    val peak: u64       = history.peak(h);
+    val plot: geom.Rect = geom.inset(r, 4.0);
     if (h.len != 0 && peak != 0) {
-        val first: u64             = history.gen_at(h, 0);
-        val span:  f32             = (history.gen_at(h, h.len - 1) - first + 1)::f32;
-        val gw:    f32             = (r.x1 - r.x0 - pad * 2.0) / span;
-        val ht:    f32             = r.y1 - r.y0 - pad * 2.0;
-        val bar:   blit.draw.Color = look.colour(theme.ACCENT, 0.5);
-        var i:     usize           = 0;
+        val first: u64         = history.gen_at(h, 0);
+        val span:  f32         = (history.gen_at(h, h.len - 1) - first + 1)::f32;
+        val gw:    f32         = plot.w / span;
+        val bar:   color.Color = look.colour(theme.ACCENT, 0.5);
+        var i:     usize       = 0;
         for (i < h.len) {
             var end: f32 = span;
             if (i + 1 < h.len) { end = (history.gen_at(h, i + 1) - first)::f32; }
-            val x0:  f32 = r.x0 + pad + (history.gen_at(h, i) - first)::f32 * gw;
-            val x1:  f32 = r.x0 + pad + end * gw;
-            val top: f32 = r.y1 - pad - ht * history.pop_at(h, i)::f32 / peak::f32;
-            bctx.quad(ui, x0, top, x1, r.y1 - pad, bar);
+            val x0:     f32 = plot.x + (history.gen_at(h, i) - first)::f32 * gw;
+            val x1:     f32 = plot.x + end * gw;
+            val height: f32 = plot.h * history.pop_at(h, i)::f32 / peak::f32;
+            draw.rect(?ui.dl, geom.rect(x0, geom.bottom(plot) - height, x1 - x0, height), bar);
             i = i + 1;
         }
     }
@@ -298,23 +292,27 @@ fun graph(ui: *bctx.Context, l: look.Look, s: *world.Shown) {
 # values: their values
 # n:      how many
 # cols:   pairs to a row
-fun pairs(ui: *bctx.Context, l: look.Look, labels: *str, values: *str, n: usize, cols: usize) {
-    bctx.push_style(ui, l.small);
-    val lh:   f32       = bctx.line_height(ui);
+fun pairs(ui: *bui.Ui, l: look.Look, labels: *str, values: *str, n: usize, cols: usize) {
+    val body: btext.Font = ui.theme.font;
+    ui.theme.font = l.small;
+    fin { ui.theme.font = body; }
+    val lh:   f32       = bui.line_height(ui) + 2.0;
     val rows: usize     = (n + cols - 1) / cols;
-    val r:    bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(lh * rows::f32), 0.0, lh * rows::f32);
-    val cw:   f32       = (r.x1 - r.x0) / cols::f32;
-    val gap:  f32       = bctx.px(ui, 8.0);
+    val r:    geom.Rect = layout.next(ui, layout.fill(), layout.px(lh * rows::f32));
+    val cw:   f32       = r.w / cols::f32;
+    val gap:  f32       = 8.0;
     var i:    usize     = 0;
     for (i < n) {
-        val x: f32 = r.x0 + (i % cols)::f32 * cw;
-        val y: f32 = r.y0 + (i / cols)::f32 * lh;
-        val w: f32 = bctx.text_width(ui, labels[i]) + gap;
-        bctx.text_at(ui, labels[i], x, y, look.colour(theme.TEXT_FAINT, 1.0));
-        blit.text.fit_at(ui, values[i], x + w, y, cw - w - gap, blit.text.CUT_END, look.colour(theme.TEXT, 1.0));
+        val x:     f32       = r.x + (i % cols)::f32 * cw;
+        val y:     f32       = r.y + (i / cols)::f32 * lh;
+        var cell:  geom.Rect = geom.rect(x, y, cw, lh);
+        val label: geom.Rect = geom.cut_left(?cell, geom.ceil(bui.text_width(ui, labels[i])));
+        bui.label_in(ui, labels[i], label, look.colour(theme.TEXT_FAINT, 1.0));
+        geom.cut_left(?cell, gap);
+        if (i % cols + 1 < cols) { geom.cut_right(?cell, gap); }
+        if (cell.w > 0.0)        { bui.label_in(ui, values[i], cell, ui.theme.text); }
         i = i + 1;
     }
-    bctx.pop_style(ui);
 }
 
 # the graphics device's name, or that it is not known yet
@@ -324,7 +322,7 @@ fun device_name(a: *app.App) str {
 }
 
 # warn that the device is a software one
-fun slow_device(ui: *bctx.Context, l: look.Look, a: *app.App) {
+fun slow_device(ui: *bui.Ui, l: look.Look, a: *app.App) {
     if (a.device.software) { look.line(ui, l.small, "no hardware GPU, so drawing is slow", theme.WARN); }
 }
 
@@ -335,7 +333,7 @@ fun slow_device(ui: *bctx.Context, l: look.Look, a: *app.App) {
 # l:  cellar's look
 # a:  application state
 # s:  the world as shown
-pub fun stats_page(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+pub fun stats_page(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     graph(ui, l, s);
 
     var labels: [11]str;
@@ -418,44 +416,30 @@ pub fun stats_page(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown
 # the ceilings a run pauses at, each switched on or off, its limit dragged along
 # 1, 2 and 5 times the powers of ten. the pool's runs to the device's memory,
 # and below its first notch leaves the pool the device's share
-fun ceilings(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+fun ceilings(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     look.heading(ui, l, "Pause a run that passes");
     var c:       ceiling.Ceilings = world.ceilings(s);
     var changed: bool             = false;
     var k:       usize            = 0;
     for (k < ceiling.COUNT) {
-        bctx.push_id_int(ui, k::u64);
-        var on: u8 = 0;
-        if (c.on[k]) { on = 1; }
-        if (bw.toggle(ui, ceiling.label(k), ?on)) {
-            c.on[k] = on != 0;
-            changed = true;
-        }
+        bui.push_id_int(ui, k::u64);
+        if (bw.toggle(ui, ceiling.label(k), ?c.on[k]).changed) { changed = true; }
         if (c.on[k]) {
-            var rd: [64]u8;
-            var o:  usize = 0;
-            var lo: usize = ceiling.notch_lo(k);
-            var hi: usize = ceiling.notch_hi(k);
-            var v:  f32   = ceiling.notch_of(c.limit[k])::f32;
+            val pm: sim.PoolMemory = world.pool(s);
+            var lo: usize          = ceiling.notch_lo(k);
+            var hi: usize          = ceiling.notch_hi(k);
+            var v:  f32            = ceiling.notch_of(c.limit[k])::f32;
             if (k == ceiling.POOL) {
-                val pm: sim.PoolMemory = world.pool(s);
                 if (pm.heap != 0) { hi = ceiling.notch_of(pm.heap / 1048576); }
                 # a notch below the first is the device's share
                 lo = lo - 1;
-                if (c.limit[k] == 0) {
-                    v = lo::f32;
-                    o = text.buf_str(?rd[0], 0, "auto, ");
-                    o = text.buf_mib(?rd[0], o, pm.share);
-                }
+                if (c.limit[k] == 0) { v = lo::f32; }
             }
-            if (o == 0) {
-                o = text.buf_grouped(?rd[0], 0, c.limit[k]);
-                o = text.buf_str(?rd[0], o, " ");
-                o = text.buf_str(?rd[0], o, ceiling.unit(k));
-            }
-            rd[o] = 0;
-            if (bw.slider(ui, "Limit", ?rd[0], ?v, lo::f32, hi::f32)) {
-                val at: usize = (v + 0.5)::usize;
+            # show the actual limit, not just the slider's notch number
+            val rg: bw.Range = bw.Range{lo: lo::f32, hi: hi::f32, step: 1.0};
+            v = geom.clamp(v, rg.lo, rg.hi);
+            if (bw.slider(ui, "Limit step", ?v, rg).changed) {
+                val at: usize = v::usize;
                 var n:  u64   = ceiling.notch(at);
                 if (k == ceiling.POOL && at <= lo) { n = 0; }
                 if (n != c.limit[k]) {
@@ -463,8 +447,22 @@ fun ceilings(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
                     changed    = true;
                 }
             }
+
+            var rd: [64]u8;
+            var o:  usize = 0;
+            if (k == ceiling.POOL && c.limit[k] == 0) {
+                o = text.buf_str(?rd[0], 0, "auto, ");
+                o = text.buf_mib(?rd[0], o, pm.share);
+            }
+            or {
+                o = text.buf_grouped(?rd[0], 0, c.limit[k]);
+                o = text.buf_str(?rd[0], o, " ");
+                o = text.buf_str(?rd[0], o, ceiling.unit(k));
+            }
+            rd[o] = 0;
+            look.line(ui, l.small, ?rd[0], theme.TEXT);
         }
-        bctx.pop_id(ui);
+        bui.pop_id(ui);
         k = k + 1;
     }
     if (changed) { app.submit(a, command.Command.ceilings{c}); }
@@ -472,7 +470,7 @@ fun ceilings(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
 
 # the graphics device drawing the window: its name, what kind it is and its
 # driver, with a warning on a software one
-fun device_info(ui: *bctx.Context, l: look.Look, a: *app.App) {
+fun device_info(ui: *bui.Ui, l: look.Look, a: *app.App) {
     look.heading(ui, l, "Graphics device");
     var labels: [3]str;
     var values: [3]str;
@@ -496,7 +494,7 @@ fun device_info(ui: *bctx.Context, l: look.Look, a: *app.App) {
 # l:  cellar's look
 # a:  application state
 # s:  the world as shown
-pub fun settings_page(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+pub fun settings_page(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     ceilings(ui, l, a, s);
     look.heading(ui, l, "Interface size");
     var scales: [4]str;
@@ -516,7 +514,7 @@ pub fun settings_page(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Sh
 # save the world or the custom pattern under the typed name, a pattern holding
 # its cells' words in the format that keeps them unless the name picks one
 fun save(a: *app.App, p: *paths.Paths, kind: u8) {
-    val name: str = blit.field.text(?a.name);
+    val name: str = field.as_str(?a.name);
     if (!saves.usable(name)) {
         app.say(a, "type a name to save under");
         ret;
@@ -543,7 +541,7 @@ fun load(a: *app.App, p: *paths.Paths, e: *saves.Entry) {
         ret;
     }
     var name: [80]u8;
-    blit.field.set(?a.name, saves.stem(e.name, ?name[0]));
+    entry.set(?a.name, saves.stem(e.name, ?name[0]));
     if (e.kind == saves.KIND_WORLD) { app.submit(a, command.Command.load_world{f.some}); }
     or                              { app.submit(a, command.Command.load_pattern{f.some}); }
 }
@@ -555,40 +553,42 @@ fun kind_name(e: *saves.Entry) str {
     ret "pattern";
 }
 
-# what the file rows draw from, and the row clicked this frame
+# keep the end of a path visible, including the extension
 # ---
-# l:       cellar's look
-# items:   the listed files
-# clicked: the clicked row's file, or the count of files for none
-rec Files {
-    l:       look.Look;
-    items:   *saves.Entry;
-    clicked: usize;
+# ui:   the interface
+# font: the face to draw with
+# s:    the path or file name
+# r:    the space for the line
+# ink:  its text colour
+fun path_line(ui: *bui.Ui, font: btext.Font, s: str, r: geom.Rect, ink: color.Color) {
+    val w:  f32 = btext.width(?ui.text, font, ui.scale, s);
+    val lh: f32 = btext.height(?ui.text, font, ui.scale);
+    val x:  f32 = geom.min(r.x, geom.right(r) - w);
+    draw.push_clip(?ui.dl, r);
+    btext.draw_text(?ui.text, ?ui.dl, font, s, x, r.y + (r.h - lh) * 0.5, ink);
+    draw.pop_clip(?ui.dl);
 }
 
-# a listed file's row: its name cut from the front to fit and its kind at
-# the right in the small face
-fun file_row(ui: *bctx.Context, user: ptr, row: blist.Row) {
-    val f:    *Files       = user::*Files;
-    val e:    *saves.Entry = ?f.items[row.index];
-    val pad:  f32          = bctx.px(ui, 8.0);
-    val kind: str          = kind_name(e);
-    if (row.hit.clicked) { f.clicked = row.index; }
-    bctx.push_style(ui, f.l.small);
-    val kw: f32 = bctx.text_width(ui, kind);
-    look.text_mid(ui, kind, row.x1 - pad - kw, row.y0, row.y1, row.dim);
-    bctx.pop_style(ui);
-    val ty: f32 = row.y0 + (row.y1 - row.y0 - bctx.line_height(ui)) / 2.0;
-    blit.text.fit_at(ui, e.name, row.x0 + pad, ty, row.x1 - row.x0 - kw - pad * 3.0, blit.text.CUT_START, row.ink);
-}
+# a listed file's row, with its kind at the right in the small face
+# ---
+# ui:  the interface
+# l:   cellar's look
+# e:   the file to show
+# i:   its index in the list
+# r:   the row in the panel
+# ret: the row was clicked
+fun file_row(ui: *bui.Ui, l: look.Look, e: *saves.Entry, i: usize, r: geom.Rect) bool {
+    val hit: bui.Response = bui.interact(ui, bui.id_int(ui, i::u64), r, bui.Sense{click: true, key: true});
+    if (hit.hovered || hit.held) { paint.control(ui, r, hit); }
 
-# the end of a path that fits across the column, in the small face
-fun path_line(ui: *bctx.Context, l: look.Look, s: str) {
-    bctx.push_style(ui, l.small);
-    val lh: f32       = bctx.line_height(ui);
-    val r:  bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(lh), 0.0, lh);
-    blit.text.fit_at(ui, s, r.x0, r.y0, r.x1 - r.x0, blit.text.CUT_START, look.colour(theme.TEXT_DIM, 1.0));
-    bctx.pop_style(ui);
+    val pad:  f32 = 8.0;
+    val kind: str = kind_name(e);
+    val w:    f32 = btext.width(?ui.text, l.small, ui.scale, kind);
+    val h:    f32 = btext.height(?ui.text, l.small, ui.scale);
+    btext.draw_text(?ui.text, ?ui.dl, l.small, kind, geom.right(r) - w - pad, r.y + (r.h - h) * 0.5, ui.theme.muted);
+    val name: geom.Rect = geom.rect(r.x + pad, r.y, geom.max(0.0, r.w - w - pad * 3.0), r.h);
+    path_line(ui, ui.theme.font, e.name, name, ui.theme.text);
+    ret hit.clicked;
 }
 
 # the files panel: a name to save the world or the custom pattern under, the
@@ -599,7 +599,7 @@ fun path_line(ui: *bctx.Context, l: look.Look, s: str) {
 # l:  cellar's look
 # a:  application state
 # p:  the data directory
-pub fun files_page(ui: *bctx.Context, l: look.Look, a: *app.App, p: *paths.Paths) {
+pub fun files_page(ui: *bui.Ui, l: look.Look, a: *app.App, p: *paths.Paths) {
     if (!p.ok) {
         look.note(ui, l, "no user data directory is known");
         ret;
@@ -610,54 +610,75 @@ pub fun files_page(ui: *bctx.Context, l: look.Look, a: *app.App, p: *paths.Paths
         if (sel listed.err) { app.say(a, "the data directory could not be read"); }
     }
 
-    bw.text_field(ui, "name", ?a.name, "Name to save as");
-    var sl: [2]str;
-    sl[0] = "Save world";
-    sl[1] = "Save pattern";
-    val w: usize = bw.buttons(ui, ?sl[0], 2);
-    if (w == 0)                      { save(a, p, saves.KIND_WORLD); }
-    if (w == 1)                      { save(a, p, saves.KIND_PATTERN); }
-    if (bw.button(ui, "Screenshot")) { a.shot = true; }
+    entry.input(ui, "###name", ?a.name, "Name to save as", saves.name_char);
+    layout.grid(ui, 2);
+    if (bw.button(ui, "Save world").clicked)   { save(a, p, saves.KIND_WORLD); }
+    if (bw.button(ui, "Save pattern").clicked) { save(a, p, saves.KIND_PATTERN); }
+    layout.end(ui);
+    if (bw.button(ui, "Screenshot").clicked) { a.shot = true; }
     look.key_tip(ui, "Screenshot", "F12");
-    path_line(ui, l, paths.dir(p));
+    val lh: f32 = btext.height(?ui.text, l.small, ui.scale);
+    path_line(ui, l.small, paths.dir(p), layout.next(ui, layout.fill(), layout.px(lh)), ui.theme.muted);
 
     if (a.saves.items.len == 0) {
         look.note(ui, l, "No saved worlds or patterns yet");
         ret;
     }
     look.note(ui, l, "Click a world to load it, a pattern to edit it, a rule to run it");
-    # the list is as tall as its rows, each with the gap after it, or as what
-    # it measured of them last frame, so it has nothing to scroll and the
-    # wheel over it scrolls the panel. a click loads, and selects nothing
-    val n:  usize       = a.saves.items.len;
-    val st: *blist.List = bst.get[blist.List](ui, bctx.id_of(ui, "files"));
-    var f:  Files       = Files{l: l, items: a.saves.items.data, clicked: n};
-    var r:  blist.Rows  = blist.rows(nil, n);
-    r.draw  = file_row;
-    r.user  = (?f)::ptr;
-    r.row_h = bctx.px(ui, ROW_H);
-    var h: f32 = (r.row_h + bw.row_gap(ui)) * n::f32;
-    if (st.scroll.content > h) { h = st.scroll.content; }
-    st.selected = n;
-    blist.show(ui, "files", st, r, h);
-    if (f.clicked < n) { load(a, p, ?a.saves.items.data[f.clicked]); }
+
+    # reserve the full list but only draw visible rows. no inner scroller
+    # takes the panel's wheel or holds a selection after a click
+    val n:       usize     = a.saves.items.len;
+    val step:    f32       = ROW_H + ui.theme.gap;
+    val rows:    geom.Rect = layout.next(ui, layout.fill(), layout.px(n::f32 * step - ui.theme.gap));
+    val visible: geom.Rect = geom.intersect(rows, draw.clip(?ui.dl));
+    if (geom.empty(visible)) { ret; }
+    bui.push_id(ui, "files");
+    var i: usize = ((visible.y - rows.y) / step)::usize;
+    for (i < n) {
+        val y: f32 = rows.y + i::f32 * step;
+        if (y >= geom.bottom(visible)) { brk; }
+        val e: *saves.Entry = ?a.saves.items.data[i];
+        if (file_row(ui, l, e, i, geom.rect(rows.x, y, rows.w, ROW_H))) { load(a, p, e); }
+        i = i + 1;
+    }
+    bui.pop_id(ui);
 }
 
-# the files page in a scrolling panel shorter than its rows
+# run the files page in a panel shorter than its rows
+# ---
+# ui:  the interface
+# l:   cellar's look
+# a:   application state
+# p:   the data directory
+# in:  the frame's input
+# ret: how far the panel content has scrolled
 #[testing]
-rec FilesProbe {
-    a:  *app.App;
-    p:  paths.Paths;
-    l:  look.Look;
-    sc: bw.Scroll;
+fun files_frame(ui: *bui.Ui, l: look.Look, a: *app.App, p: *paths.Paths, in: io.Input) f32 {
+    in.time = ui.time + 0.016;
+    bui.begin(ui, in, 300.0, 300.0);
+    val body:   bw.Scroll = bw.begin_scroll(ui, "panel", layout.px(250.0));
+    val offset: f32       = body.rect.y - layout.avail(ui).y;
+    files_page(ui, l, a, p);
+    bw.end_scroll(ui, body);
+    bui.end(ui);
+    ret offset;
 }
 
+# where a file row claimed input last frame
+# ---
+# ui:  the interface
+# i:   the file's index
+# ret: the visible part of the row, empty if it was not drawn
 #[testing]
-fun files_ui(ui: *bctx.Context, user: ptr) {
-    val fp:   *FilesProbe   = user::*FilesProbe;
-    val body: bw.ScrollArea = bw.begin_scroll(ui, "panel", ?fp.sc, 200.0);
-    files_page(ui, fp.l, fp.a, ?fp.p);
-    bw.end_scroll(ui, ?fp.sc, body);
+fun file_rect(ui: *bui.Ui, i: u64) geom.Rect {
+    val key: u64   = id.of_int(id.of(id.of(id.ROOT, "panel"), "files"), i);
+    var j:   usize = 0;
+    for (j < ui.claims.len) {
+        if (ui.claims.data[j].id == key) { ret ui.claims.data[j].rect; }
+        j = j + 1;
+    }
+    ret geom.Rect{};
 }
 
 test files_page__the_panel_scrolls_under_the_rows {
@@ -676,34 +697,36 @@ test files_page__the_panel_scrolls_under_the_rows {
         if (sel pushed.err) { ret 1; }
         i = i + 1;
     }
-    var fp: FilesProbe;
-    fp.a         = ?a;
-    fp.p.ok      = true;
-    fp.p.dir[0]  = 0;
-    fp.sc.offset = 0.0;
-    var d:  blit.driver.Driver;
-    val di: err[allo.Error] = blit.driver.init(?d, ?al, 300.0, 300.0, files_ui, (?fp)::ptr);
+    a.saves.items.data[1].name = "second.rle";
+    var p: paths.Paths;
+    p.ok = true;
+    var ui: bui.Ui;
+    val di: err[allo.Error] = bui.init(?ui, ?al);
     if (sel di.err) { ret 1; }
-    val l: opt[look.Look] = look.apply(?d.ctx);
-    if (sel l.none) { ret 2; }
-    fp.l = l.some;
-    blit.driver.steps(?d, 2);
+    val l: look.Look = look.apply(?ui);
+    files_frame(?ui, l, ?a, ?p, io.Input{});
 
-    # the wheel over a row scrolls the panel, the list having nothing to scroll
-    val row: u64 = blit.driver.at(?d, 100.0, 190.0);
-    if (row == 0)                                 { ret 3; }
-    if (!blit.driver.scroll(?d, row, 0.0, -60.0)) { ret 4; }
-    blit.driver.settle(?d);
-    if (fp.sc.offset <= 0.0) { ret 5; }
+    # wheel input over a file moves the enclosing panel on the next frame
+    val row: geom.Rect = file_rect(?ui, 1);
+    if (geom.empty(row)) { ret 3; }
+    files_frame(?ui, l, ?a, ?p, io.Input{present: true, mouse: geom.center(row), wheel: geom.vec2(0.0, 1.0)});
+    val off: f32 = files_frame(?ui, l, ?a, ?p, io.Input{});
+    if (off <= 0.0) { ret 4; }
+    val moved: geom.Rect = file_rect(?ui, 1);
+    if (geom.empty(moved) || moved.y >= row.y) { ret 5; }
 
-    # a click on a row loads its file and selects nothing
-    val second: u64 = blit.id.child_int(blit.driver.find(?d, "panel/files"), 1);
-    if (!blit.driver.click(?d, second))                                    { ret 6; }
+    # press and release at the row's new position to load that file once
+    val at_row: geom.Vec2 = geom.center(moved);
+    files_frame(?ui, l, ?a, ?p, io.Input{present: true, mouse: at_row, pressed: io.BUTTON_LEFT, down: io.BUTTON_LEFT});
+    if (a.queue.items.len != 0) { ret 6; }
+    files_frame(?ui, l, ?a, ?p, io.Input{present: true, mouse: at_row, released: io.BUTTON_LEFT});
     if (a.queue.items.len != 1 || !sel a.queue.items.data[0].load_pattern) { ret 7; }
+    if (!str_equals(field.as_str(?a.name), "second"))                      { ret 8; }
+    if (ui.out.open != 0)                                                  { ret 9; }
 
     # the entries' names are not the list's to free
     a.saves.items.len = 0;
-    val freed: err[allo.Error] = blit.driver.free(?d);
+    val freed: err[allo.Error] = bui.free(?ui);
     if (sel freed.err) { ret 1; }
     app.dnit(?a);
     ret 0;

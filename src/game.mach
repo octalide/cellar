@@ -20,10 +20,8 @@
 # generation the thread published, and the panels read what it posted of it
 # (world.Shown), never the world itself.
 
-use bctx: blit.context;
-use binp: blit.input;
-use bint: blit.interact;
-use blit.lib.blit;
+use blit.core.geom;
+use bctx: blit.core.ui;
 use boom.context.Context;
 use boom.context.context_fail;
 use boom.context.context_stop;
@@ -159,7 +157,7 @@ pub rec Game {
     gui:         gui.Gui;
     gui_ok:      bool;
     msgs:        hud.Messages;
-    world:       bint.Hit;
+    world:       bctx.Response;
     paths:       paths.Paths;
     snap:        shot.Shot;
     capture:     str;
@@ -270,10 +268,6 @@ pub fun on_init(ctx: *Context) {
     device.of(?g.app.device, ?info);
     sketch.init(?g.sketches, ?g.a, gfx.renderer_device(?g.renderer));
     g.gui_ok = gui.init(?g.gui, ?g.a, gfx.renderer_device(?g.renderer), ctx);
-    if (g.gui_ok) {
-        val pe: err[blit.state.Error] = panel.persist(?g.gui.ui);
-        g.gui_ok = !(sel pe.err);
-    }
     if (!g.gui_ok) {
         gui.dnit(?g.gui);
         give_up(ctx, "could not set up the interface");
@@ -620,27 +614,28 @@ pub fun on_tick(ctx: *Context) {
 
 # whether the pointer is over the world with nothing of the interface on top
 fun over_world(g: *Game) bool {
-    ret g.world.hot;
+    ret g.world.hovered;
 }
 
 # apply the tool under the cursor when nothing of the interface is in the way;
 # the world takes the pointer only where no interface claim is on top, and a
 # press that began on a control stays the control's
 fun edit_world(g: *Game, cam: render.Camera) {
-    val h: *bint.Hit = ?g.world;
-    val a: *app.App  = ?g.app;
+    val mouse: geom.Vec2      = g.gui.ui.in.mouse;
+    val h:     *bctx.Response = ?g.world;
+    val a:     *app.App       = ?g.app;
     # a drag of the bounds goes on wherever the pointer goes until released
     if (a.tool == app.TOOL_BOUNDS || bounds.busy(a)) {
         var gr: topology.Grid = g.shown.rule.grid;
-        bounds.tool(a, ?gr, cam, app.scale(a.scale_idx), h.mx, h.my, h.pressed && over_world(g), h.held);
+        bounds.tool(a, ?gr, cam, app.scale(a.scale_idx), mouse.x, mouse.y, h.pressed && over_world(g), h.held);
         ret;
     }
     # the wall tool draws any gesture's shape, which goes on wherever the
     # pointer goes until it is finished
     if (a.tool == app.TOOL_WALL || a.walls.active) {
         val pressed: bool = h.pressed && over_world(g) && !a.picking;
-        if (gesture.track(?a.walls, cam, app.scale(a.scale_idx), h.mx, h.my, pressed, h.held)) { app.draw_walls(a); }
-        if (a.tool == app.TOOL_WALL || a.walls.active)                                         { ret; }
+        if (gesture.track(?a.walls, cam, app.scale(a.scale_idx), mouse.x, mouse.y, pressed, h.held)) { app.draw_walls(a); }
+        if (a.tool == app.TOOL_WALL || a.walls.active)                                               { ret; }
     }
     if (!over_world(g)) {
         a.stroke = false;
@@ -648,7 +643,7 @@ fun edit_world(g: *Game, cam: render.Camera) {
     }
     var cx: i64 = 0;
     var cy: i64 = 0;
-    render.cell_at(cam, h.mx, h.my, ?cx, ?cy);
+    render.cell_at(cam, mouse.x, mouse.y, ?cx, ?cy);
     # a click names the region to fill, and is not an edit
     if (a.picking) {
         if (h.pressed) {
@@ -727,7 +722,7 @@ fun hover(g: *Game, d: *paint.Paint, cam: render.Camera) {
     if (!over_world(g) || cam.ppc < 4.0 || a.tool == app.TOOL_STAMP) { ret; }
     var cx: i64 = 0;
     var cy: i64 = 0;
-    render.cell_at(cam, g.world.mx, g.world.my, ?cx, ?cy);
+    render.cell_at(cam, g.gui.ui.in.mouse.x, g.gui.ui.in.mouse.y, ?cx, ?cy);
     val x0: f32 = render.screen_x(cam, cx::f64);
     val y0: f32 = render.screen_y(cam, cy::f64);
     paint.frame(d, x0, y0, x0 + cam.ppc, y0 + cam.ppc, 1.0, theme.HOVER_CELL, 0.6);
@@ -742,7 +737,7 @@ fun ghost(g: *Game, d: *paint.Paint, pt: render.Port, cam: render.Camera) {
     if (a.tool != app.TOOL_STAMP || !over_world(g)) { ret; }
     var cx: i64 = 0;
     var cy: i64 = 0;
-    render.cell_at(cam, g.world.mx, g.world.my, ?cx, ?cy);
+    render.cell_at(cam, g.gui.ui.in.mouse.x, g.gui.ui.in.mouse.y, ?cx, ?cy);
     val p:  *pattern.Pattern = arrange.active(a);
     val o:  u8               = a.orient;
     val pw: usize            = pattern.width(p, o);
@@ -872,8 +867,8 @@ pub fun on_draw(ctx: *Context) {
     # the world shows: the world claims its port beneath everything else, so
     # the pointer reaches it only where no control is on top. a capture has no
     # user, so any pointer over its window is not one
-    val pointer: bool          = ctx.input.pointer_in && g.capture == nil;
-    val bu:      *bctx.Context = ?g.gui.ui;
+    val pointer: bool     = ctx.input.pointer_in && g.capture == nil;
+    val bu:      *bctx.Ui = ?g.gui.ui;
     gui.begin(?g.gui, sw, sh, sc, pointer);
     var scene: panel.Scene = panel.Scene{l: g.gui.look, a: a, s: ?g.shown, p: ?g.paths, sk: ?g.sketches};
     var pt:    render.Port = render.Port{x0: 0.0, y0: 0.0, w: sw, h: sh};
@@ -883,18 +878,19 @@ pub fun on_draw(ctx: *Context) {
         a.refit = false;
     }
     val seen: render.Camera = camera(a, pt);
-    g.world = bint.hit(bu, bctx.id_of(bu, "world"), pt.x0, pt.y0, pt.x0 + pt.w, pt.y0 + pt.h, binp.BUTTON_LEFT);
+    val port: geom.Rect     = geom.Rect{x: pt.x0 / sc, y: pt.y0 / sc, w: pt.w / sc, h: pt.h / sc};
+    g.world = bctx.interact(bu, bctx.id(bu, "world"), port, bctx.Sense{drag: true});
     hud.selection_size(bu, g.gui.look, a, seen, pt);
     bounds.label(bu, g.gui.look, a, seen, pt);
     if (g.bench == args.BENCH_NONE) {
         hud.readout(bu, g.gui.look, a, ?g.shown, pt);
-        val stepped: i32 = hud.position(bu, g.gui.look, seen, pt, over_world(g), g.world.mx, g.world.my);
+        val stepped: i32 = hud.position(bu, g.gui.look, seen, pt, over_world(g), bu.in.mouse.x, bu.in.mouse.y);
         if (stepped != 0) { zoom_step(a, stepped > 0); }
         hud.toast(bu, ?g.msgs, a, pt);
         hud.pool_offer(bu, g.gui.look, a, ?g.shown, pt);
         hud.help(bu, a, sw, sh);
         val notches: f32 = gui.notches(?g.gui);
-        if (notches != 0.0 && over_world(g)) { zoom_at(a, pt, g.world.mx, g.world.my, notches); }
+        if (notches != 0.0 && over_world(g)) { zoom_at(a, pt, bu.in.mouse.x, bu.in.mouse.y, notches); }
         edit_world(g, seen);
     }
     gui.end(?g.gui, ctx);
