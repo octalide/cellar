@@ -77,15 +77,15 @@ formats, headless runs and the bench in full.
 
 ## Build
 
-Requires [Mach](https://github.com/briar-systems/mach) 7.2.0 or newer and a C
-compiler for GLFW, which mach-glfw builds from source (on linux, the X11 and
-Wayland development headers and `wayland-scanner`).
+Requires [Mach](https://github.com/briar-systems/mach) 8.29.0 or later in the 8.x
+series and a C compiler for GLFW. On linux, install the X11 and Wayland
+development headers and `wayland-scanner` for mach-glfw.
 
 ```
 git clone https://github.com/octalide/cellar
 cd cellar
-mach dep pull .   # realize the pinned std, boom, image and their dependencies
-mach build .
+mach dep pull .   # fetch the versions pinned in mach.toml
+mach build .      # build and embed the SPIR-V shaders, then build cellar
 mach run .
 mach test . --timeout 5m
 ```

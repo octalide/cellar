@@ -6,6 +6,11 @@ All notable changes to cellar are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Rebuilt the editor with blit 0.18 and boom 0.59. The HUD and Stats labels are easier to read, and the pattern list highlights the previewed pattern. The new dock format resets panel positions once on upgrade, keeping other settings (#333).
+- Building from source now requires Mach 8.29.0 or later in the 8.x series. `mach.toml` pins the dependencies and defines the SPIR-V shaders as one artifact family (#333).
+
 ## [0.13.2] - 2026-10-04
 
 ### Changed
