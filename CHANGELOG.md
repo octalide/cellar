@@ -6,6 +6,8 @@ All notable changes to cellar are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.3] - 2027-01-01
+
 ### Changed
 
 - Rebuilt the editor with blit 0.18 and boom 0.59. The HUD and Stats labels are easier to read, and the pattern list highlights the previewed pattern. The new dock format resets panel positions once on upgrade, keeping other settings (#333).
@@ -291,6 +293,20 @@ All notable changes to cellar are recorded here. The format follows
 - The world is no longer stretched while the side panel is open (#15).
 - A restored rule that matches a preset keeps the preset's name.
 
-[Unreleased]: https://github.com/octalide/cellar/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/octalide/cellar/compare/v0.13.3...HEAD
+[0.13.3]: https://github.com/octalide/cellar/releases/tag/v0.13.3
+[0.13.2]: https://github.com/octalide/cellar/releases/tag/v0.13.2
+[0.13.1]: https://github.com/octalide/cellar/releases/tag/v0.13.1
+[0.13.0]: https://github.com/octalide/cellar/releases/tag/v0.13.0
+[0.12.0]: https://github.com/octalide/cellar/releases/tag/v0.12.0
+[0.11.0]: https://github.com/octalide/cellar/releases/tag/v0.11.0
+[0.10.1]: https://github.com/octalide/cellar/releases/tag/v0.10.1
+[0.10.0]: https://github.com/octalide/cellar/releases/tag/v0.10.0
+[0.9.0]: https://github.com/octalide/cellar/releases/tag/v0.9.0
+[0.8.0]: https://github.com/octalide/cellar/releases/tag/v0.8.0
+[0.7.1]: https://github.com/octalide/cellar/releases/tag/v0.7.1
+[0.7.0]: https://github.com/octalide/cellar/releases/tag/v0.7.0
+[0.6.0]: https://github.com/octalide/cellar/releases/tag/v0.6.0
+[0.5.0]: https://github.com/octalide/cellar/releases/tag/v0.5.0
 [0.4.0]: https://github.com/octalide/cellar/releases/tag/v0.4.0
 [0.3.0]: https://github.com/octalide/cellar/releases/tag/v0.3.0
