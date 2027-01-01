@@ -11,16 +11,20 @@
 # lists typed in place (cellar.sumlist). a paint stroke on the wide grid ends
 # when the panel is not drawn (idle).
 
-use bctx: blit.context;
-use binp: blit.input;
-use bint: blit.interact;
-use blay: blit.layout;
-use blit.lib.blit;
-use bth: blit.theme;
-use bw:  blit.widget;
+use blit.core.draw;
+use blit.core.geom;
+use blit.core.io;
+use blit.core.layout;
+use blit.core.text.Font;
+use bui: blit.core.ui;
+use blit.widgets.button.button;
+use blit.widgets.field;
+use blit.widgets.paint;
+use blit.widgets.segmented.segmented;
 use cellar.app;
 use cellar.brush;
 use cellar.command;
+use cellar.entry;
 use cellar.look;
 use cellar.rule;
 use kernel: cellar.rules.weighted;
@@ -86,53 +90,41 @@ fun shade(m: i32) f32 {
 
 # a cell of a weight grid: its face, its weight's shade, the centre framed,
 # and the weight in the small face when it fits
-fun cell(ui: *bctx.Context, x0: f32, y0: f32, x1: f32, y1: f32, face: u32, centre: bool, wv: i32) {
-    bctx.quad(ui, x0, y0, x1, y1, look.colour(face, 1.0));
-    if (wv > 0) { bctx.quad(ui, x0, y0, x1, y1, look.colour(theme.ACCENT, 0.2 + 0.8 * shade(wv))); }
-    or (wv < 0) { bctx.quad(ui, x0, y0, x1, y1, look.colour(theme.WARN, 0.2 + 0.8 * shade(0 - wv))); }
-    if (centre) { bctx.frame(ui, x0, y0, x1, y1, bctx.px(ui, 1.0), look.colour(theme.TEXT_DIM, 1.0)); }
+fun cell(ui: *bui.Ui, box: geom.Rect, h: bui.Response, centre: bool, wv: i32) {
+    paint.control(ui, box, h);
+    if (wv > 0) { draw.rect(?ui.dl, box, look.colour(theme.ACCENT, 0.2 + 0.8 * shade(wv))); }
+    or (wv < 0) { draw.rect(?ui.dl, box, look.colour(theme.WARN, 0.2 + 0.8 * shade(0 - wv))); }
+    if (centre) { draw.stroke(?ui.dl, box, geom.Radii{}, 1.0, look.colour(theme.TEXT_DIM, 1.0)); }
     var num: [24]u8;
     num[text.buf_i64(?num[0], 0, wv::i64)] = 0;
     var ink: u32 = theme.TEXT_FAINT;
     if (wv != 0) { ink = theme.ACCENT_INK; }
     # a label wider than its cell is left out, as on a wide footprint
-    if (bctx.text_width(ui, ?num[0]) <= x1 - x0) { look.text_centre(ui, ?num[0], x0, y0, x1, y1, look.colour(ink, 1.0)); }
-}
-
-# the fill of a control in a state, as the theme paints a button
-fun face(hot: bool, held: bool, on: bool) u32 {
-    if (on)   { ret theme.ACCENT; }
-    if (held) { ret theme.CONTROL_ON; }
-    if (hot)  { ret theme.CONTROL_HOT; }
-    ret theme.CONTROL;
+    if (bui.text_width(ui, ?num[0]) <= box.w) { bui.label_center(ui, ?num[0], box, look.colour(ink, 1.0)); }
 }
 
 # the clickable weight grid, centred in the column
-fun weights(ui: *bctx.Context, l: look.Look, k: *kernel.Kernel) bool {
-    val r:  i64       = k.radius::i64;
-    val n:  i64       = 2 * r + 1;
-    val av: bctx.Area = bw.avail(ui);
-    val w:  f32       = av.x1 - av.x0;
-    var c:  f32       = bctx.px(ui, CELL);
-    if (c * n::f32 > w) { c = w / n::f32; }
-    val g:  bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(c * n::f32), 0.0, c * n::f32);
-    val x0: f32       = g.x0 + (w - c * n::f32) / 2.0;
-    val y0: f32       = g.y0;
-    val sp: f32       = bctx.px(ui, 2.0);
-    var ed: bool      = false;
+fun weights(ui: *bui.Ui, l: look.Look, k: *kernel.Kernel) bool {
+    val r:    i64       = k.radius::i64;
+    val n:    i64       = 2 * r + 1;
+    val c:    f32       = geom.min(CELL, layout.avail(ui).w / n::f32);
+    val side: f32       = c * n::f32;
+    val area: geom.Rect = layout.next(ui, layout.fill(), layout.px(side));
+    val grid: geom.Rect = geom.centered(area, side, side);
+    var ed:   bool      = false;
 
-    bctx.push_style(ui, l.small);
+    val body: Font = ui.theme.font;
+    ui.theme.font = l.small;
+    bui.push_id(ui, "weight");
     var dy: i64 = 0 - r;
     for (dy <= r) {
         var dx: i64 = 0 - r;
         for (dx <= r) {
-            val cx0: f32 = x0 + (dx + r)::f32 * c;
-            val cy0: f32 = y0 + (dy + r)::f32 * c;
-            bctx.push_id_int(ui, ((dy + r) * n + dx + r)::u64);
-            val h: bint.Hit = bint.hit(ui, bctx.id_of(ui, "weight"), cx0, cy0, cx0 + c - sp, cy0 + c - sp, binp.BUTTON_LEFT);
-            bctx.pop_id(ui);
-            val wv: i32 = kernel.weight_at(k, dx, dy);
-            cell(ui, cx0, cy0, cx0 + c - sp, cy0 + c - sp, face(h.hot, h.held, false), dx == 0 && dy == 0, wv);
+            val box: geom.Rect    = geom.rect(grid.x + (dx + r)::f32 * c, grid.y + (dy + r)::f32 * c, c - 2.0, c - 2.0);
+            val id:  u64          = bui.id_int(ui, ((dy + r) * n + dx + r)::u64);
+            val h:   bui.Response = bui.interact(ui, id, box, bui.Sense{click: true, key: true});
+            val wv:  i32          = kernel.weight_at(k, dx, dy);
+            cell(ui, box, h, dx == 0 && dy == 0, wv);
             if (h.clicked) {
                 kernel.set_weight(k, dx, dy, cycle(wv));
                 ed = true;
@@ -141,48 +133,44 @@ fun weights(ui: *bctx.Context, l: look.Look, k: *kernel.Kernel) bool {
         }
         dy = dy + 1;
     }
-    bctx.pop_style(ui);
+    bui.pop_id(ui);
+    ui.theme.font = body;
     ret ed;
 }
 
 # one labelled, wrapping row of sum toggles over a set
-fun sums(ui: *bctx.Context, l: look.Look, label: str, m: *kernel.Sums, most: i32) bool {
+fun sums(ui: *bui.Ui, l: look.Look, label: str, m: *kernel.Sums, most: i32) bool {
     look.note(ui, l, label);
-    val av:  bctx.Area = bw.avail(ui);
-    val w:   f32       = av.x1 - av.x0;
-    val g:   f32       = bctx.px(ui, 3.0);
-    var t:   f32       = bctx.px(ui, TOG);
-    var per: usize     = ((w + g) / (t + g))::usize;
+    val w:   f32 = layout.avail(ui).w;
+    val g:   f32 = ui.theme.gap;
+    var per: u32 = ((w + g) / (TOG + g))::u32;
     if (per < 1) { per = 1; }
-    t = (w + g) / per::f32 - g;
-    val count: usize     = (most + 1)::usize;
-    val rows:  usize     = (count + per - 1) / per;
-    val box:   bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(rows::f32 * (t + g) - g), 0.0, rows::f32 * (t + g) - g);
-    var ed:    bool      = false;
-    bctx.push_style(ui, l.small);
-    bctx.push_id_str(ui, label);
+    val t:  f32  = (w + g) / per::f32 - g;
+    var ed: bool = false;
+
+    val body: Font = ui.theme.font;
+    ui.theme.font = l.small;
+    bui.push_id(ui, label);
+    layout.grid(ui, per);
     var i: usize = 0;
-    for (i < count) {
-        val x0: f32  = box.x0 + (i % per)::f32 * (t + g);
-        val y0: f32  = box.y0 + (i / per)::f32 * (t + g);
-        val on: bool = kernel.has(m, i) != 0;
-        bctx.push_id_int(ui, i::u64);
-        val h: bint.Hit = bint.hit(ui, bctx.id_of(ui, "sum"), x0, y0, x0 + t, y0 + t, binp.BUTTON_LEFT);
-        bctx.pop_id(ui);
-        val st: u8 = bth.pick(h.hot, h.held, on, false);
-        bctx.box(ui, bth.BUTTON, st, x0, y0, x0 + t, y0 + t);
+    for (i <= most) {
+        val box: geom.Rect    = layout.next(ui, layout.fill(), layout.px(t));
+        val h:   bui.Response = bui.interact(ui, bui.id_int(ui, i::u64), box, bui.Sense{click: true, key: true});
+        val on:  bool         = kernel.has(m, i) != 0;
+        if (on) { paint.accent(ui, box, h); }
+        or      { paint.control(ui, box, h); }
         var num: [8]u8;
-        val o:   usize = text.buf_u64(?num[0], 0, i::u64);
-        num[o] = 0;
-        look.text_centre(ui, ?num[0], x0, y0, x0 + t, y0 + t, bctx.paint_of(ui, bth.BUTTON, st).text);
+        num[text.buf_u64(?num[0], 0, i::u64)] = 0;
+        bui.label_center(ui, ?num[0], box, paint.ink(ui, on));
         if (h.clicked) {
             kernel.toggle(m, i);
             ed = true;
         }
         i = i + 1;
     }
-    bctx.pop_id(ui);
-    bctx.pop_style(ui);
+    layout.end(ui);
+    bui.pop_id(ui);
+    ui.theme.font = body;
     ret ed;
 }
 
@@ -192,22 +180,23 @@ fun sums(ui: *bctx.Context, l: look.Look, label: str, m: *kernel.Sums, most: i32
 # label: the label, and the stepper's key
 # value: the value shown
 # ret:   -1 for -, 1 for +, 0 for neither
-fun stepper(ui: *bctx.Context, label: str, value: str) i32 {
-    val h:   f32             = bw.control_height(ui);
-    val r:   bctx.Area       = bw.place(ui, blay.fill(1.0), blay.fixed(h), 0.0, h);
-    val ink: blit.draw.Color = look.colour(theme.TEXT, 1.0);
-    look.text_mid(ui, label, r.x0, r.y0, r.y1, ink);
-    var d: i32 = 0;
-    bctx.push_id_str(ui, label);
-    if (bw.button_at(ui, "+", r.x1 - h, r.y0, r.x1, r.y1, false)) { d = 1; }
-    look.text_centre(ui, value, r.x1 - h * 2.0, r.y0, r.x1 - h, r.y1, ink);
-    if (bw.button_at(ui, "-", r.x1 - h * 3.0, r.y0, r.x1 - h * 2.0, r.y1, false)) { d = -1; }
-    bctx.pop_id(ui);
+fun stepper(ui: *bui.Ui, label: str, value: str) i32 {
+    val h: f32       = ui.theme.unit;
+    var r: geom.Rect = layout.next(ui, layout.fill(), layout.px(h));
+    var d: i32       = 0;
+    bui.push_id(ui, label);
+    layout.put(ui, geom.cut_right(?r, h));
+    if (button(ui, "+").clicked) { d = 1; }
+    bui.label_center(ui, value, geom.cut_right(?r, h), ui.theme.text);
+    layout.put(ui, geom.cut_right(?r, h));
+    if (button(ui, "-").clicked) { d = -1; }
+    bui.label_in(ui, label, r, ui.theme.text);
+    bui.pop_id(ui);
     ret d;
 }
 
 # the radius stepper
-fun radius(ui: *bctx.Context, k: *kernel.Kernel) bool {
+fun radius(ui: *bui.Ui, k: *kernel.Kernel) bool {
     var num: [24]u8;
     num[text.buf_u64(?num[0], 0, k.radius::u64)] = 0;
     val d: i32 = stepper(ui, "Radius", ?num[0]);
@@ -224,17 +213,10 @@ fun radius(ui: *bctx.Context, k: *kernel.Kernel) bool {
 
 # the wide grid's cell size in a column w wide: the footprint fitted to it,
 # larger at a zoom level
-fun wide_cell(ui: *bctx.Context, w: f32, zoom: usize, n: i64) f32 {
-    var c: f32 = bctx.px(ui, CELL);
-    if (c * n::f32 > w)                                     { c = w / n::f32; }
-    if (zoom > 0 && bctx.px(ui, brush.zoom_cell(zoom)) > c) { c = bctx.px(ui, brush.zoom_cell(zoom)); }
+fun wide_cell(w: f32, zoom: usize, n: i64) f32 {
+    val c: f32 = geom.min(CELL, w / n::f32);
+    if (zoom > 0) { ret geom.max(c, brush.zoom_cell(zoom)); }
     ret c;
-}
-
-# the column's width
-fun column(ui: *bctx.Context) f32 {
-    val av: bctx.Area = bw.avail(ui);
-    ret av.x1 - av.x0;
 }
 
 # whether an offset is among n images
@@ -258,15 +240,22 @@ fun first_cell(c: i64, r: i64, shown: i64, n: i64) i64 {
 # a scroll bar over the wide grid, its thumb the view's share of the
 # footprint; ret where a drag on it puts the view's centre, as a fraction
 # of the footprint, or none
-fun bar(ui: *bctx.Context, key: str, x0: f32, y0: f32, x1: f32, y1: f32, lo: f32, hi: f32, across: bool) opt[f32] {
-    val h: bint.Hit = bint.hit(ui, bctx.id_of(ui, key), x0, y0, x1, y1, binp.BUTTON_LEFT);
-    bctx.box(ui, bth.SCROLLBAR, bth.NORMAL, x0, y0, x1, y1);
-    val st: u8 = bth.pick(h.hot, h.held, false, false);
-    if (across)  { bctx.box(ui, bth.SCROLLBAR_THUMB, st, x0 + (x1 - x0) * lo, y0, x0 + (x1 - x0) * hi, y1); }
-    or           { bctx.box(ui, bth.SCROLLBAR_THUMB, st, x0, y0 + (y1 - y0) * lo, x1, y0 + (y1 - y0) * hi); }
+fun bar(ui: *bui.Ui, key: str, track: geom.Rect, lo: f32, hi: f32, across: bool) opt[f32] {
+    val h: bui.Response = bui.interact(ui, bui.id(ui, key), track, bui.Sense{drag: true});
+    draw.rect(?ui.dl, track, ui.theme.raised);
+    var thumb: geom.Rect = track;
+    if (across) {
+        thumb.x = track.x + track.w * lo;
+        thumb.w = track.w * (hi - lo);
+    }
+    or {
+        thumb.y = track.y + track.h * lo;
+        thumb.h = track.h * (hi - lo);
+    }
+    paint.accent(ui, thumb, h);
     if (!h.held) { ret opt[f32].none{}; }
-    if (across)  { ret opt[f32].some{(h.mx - x0) / (x1 - x0)}; }
-    ret opt[f32].some{(h.my - y0) / (y1 - y0)};
+    if (across)  { ret opt[f32].some{(ui.mouse.x - track.x) / track.w}; }
+    ret opt[f32].some{(ui.mouse.y - track.y) / track.h};
 }
 
 # the wide weight grid: a zoomed, scrolled view of the footprint painted by
@@ -277,16 +266,15 @@ fun bar(ui: *bctx.Context, key: str, x0: f32, y0: f32, x1: f32, y1: f32, lo: f32
 # b:   the brush and view
 # k:   the kernel, painted in place
 # ret: whether a weight changed
-fun wide_weights(ui: *bctx.Context, l: look.Look, b: *brush.Brush, k: *kernel.Kernel) bool {
+fun wide_weights(ui: *bui.Ui, l: look.Look, b: *brush.Brush, k: *kernel.Kernel) bool {
     val r:     i64 = k.radius::i64;
     val n:     i64 = 2 * r + 1;
-    val w:     f32 = column(ui);
-    val bw_:   f32 = bctx.px(ui, BAR);
-    val g:     f32 = bctx.px(ui, 3.0);
-    val c:     f32 = wide_cell(ui, w, b.zoom, n);
+    val w:     f32 = layout.avail(ui).w;
+    val g:     f32 = 3.0;
+    val c:     f32 = wide_cell(w, b.zoom, n);
     var shown: i64 = n;
     if (c * n::f32 > w + 0.5) {
-        shown = ((w - bw_ - g) / c)::i64;
+        shown = ((w - BAR - g) / c)::i64;
         if (shown < 1) { shown = 1; }
     }
     val fx: i64 = first_cell(b.cx, r, shown, n);
@@ -296,54 +284,56 @@ fun wide_weights(ui: *bctx.Context, l: look.Look, b: *brush.Brush, k: *kernel.Ke
     val bars: bool = shown < n;
     val side: f32  = c * shown::f32;
     var room: f32  = side;
-    if (bars) { room = side + g + bw_; }
-    val area: bctx.Area = bw.place(ui, blay.fill(1.0), blay.fixed(room), 0.0, room);
-    val x0:   f32       = area.x0 + (w - room) / 2.0;
-    val y0:   f32       = area.y0;
-    val h:    bint.Hit  = bint.hit(ui, bctx.id_of(ui, "grid"), x0, y0, x0 + side, y0 + side, binp.BUTTON_LEFT);
-    val in:   bool      = h.mx >= x0 && h.mx < x0 + side && h.my >= y0 && h.my < y0 + side;
-    val over: bool      = h.hot || (h.held && in);
-    var hx:   i64       = 0;
-    var hy:   i64       = 0;
+    if (bars) { room = side + g + BAR; }
+    val area: geom.Rect    = layout.next(ui, layout.fill(), layout.px(room));
+    val x0:   f32          = area.x + (w - room) / 2.0;
+    val y0:   f32          = area.y;
+    val grid: geom.Rect    = geom.rect(x0, y0, side, side);
+    val h:    bui.Response = bui.interact(ui, bui.id(ui, "grid"), grid, bui.Sense{drag: true});
+    val over: bool         = h.hovered || (h.held && geom.contains(grid, ui.mouse));
+    var hx:   i64          = 0;
+    var hy:   i64          = 0;
     var at:   [8]brush.Offset;
-    var na:   usize     = 0;
-    var ed:   bool      = false;
+    var na:   usize        = 0;
+    var ed:   bool         = false;
     if (over) {
-        hx = fx + ((h.mx - x0) / c)::i64 - r;
-        hy = fy + ((h.my - y0) / c)::i64 - r;
+        hx = fx + ((ui.mouse.x - x0) / c)::i64 - r;
+        hy = fy + ((ui.mouse.y - y0) / c)::i64 - r;
         if (hx > r) { hx = r; }
         if (hy > r) { hy = r; }
         na = brush.images(hx, hy, b.sym, ?at[0]);
         if (h.held && brush.paint(k, hx, hy, b.weight, b.sym)) { ed = true; }
     }
 
-    var gap: f32 = bctx.px(ui, 2.0);
-    if (c < bctx.px(ui, 10.0)) { gap = bctx.px(ui, 1.0); }
-    bctx.push_style(ui, l.small);
+    var gap: f32 = 2.0;
+    if (c < 10.0) { gap = 1.0; }
+    val body: Font = ui.theme.font;
+    ui.theme.font = l.small;
     var iy: i64 = 0;
     for (iy < shown) {
         var ix: i64 = 0;
         for (ix < shown) {
-            val dx:  i64  = fx + ix - r;
-            val dy:  i64  = fy + iy - r;
-            val cx0: f32  = x0 + ix::f32 * c;
-            val cy0: f32  = y0 + iy::f32 * c;
-            val hot: bool = na > 0 && among(?at[0], na, dx, dy);
-            cell(ui, cx0, cy0, cx0 + c - gap, cy0 + c - gap, face(hot, false, false), dx == 0 && dy == 0, kernel.weight_at(k, dx, dy));
-            if (hot) { bctx.frame(ui, cx0, cy0, cx0 + c - gap, cy0 + c - gap, bctx.px(ui, 1.0), look.colour(theme.TEXT, 0.8)); }
+            val dx:  i64       = fx + ix - r;
+            val dy:  i64       = fy + iy - r;
+            val cx0: f32       = x0 + ix::f32 * c;
+            val cy0: f32       = y0 + iy::f32 * c;
+            val hot: bool      = na > 0 && among(?at[0], na, dx, dy);
+            val box: geom.Rect = geom.rect(cx0, cy0, c - gap, c - gap);
+            cell(ui, box, bui.Response{hovered: hot}, dx == 0 && dy == 0, kernel.weight_at(k, dx, dy));
+            if (hot) { draw.stroke(?ui.dl, box, geom.Radii{}, 1.0, look.colour(theme.TEXT, 0.8)); }
             ix = ix + 1;
         }
         iy = iy + 1;
     }
-    bctx.pop_style(ui);
+    ui.theme.font = body;
 
     if (bars) {
         # the bars show the view's share of the footprint, and a drag on one centres the view there
-        val sx: opt[f32] = bar(ui, "across", x0, y0 + side + g, x0 + side, y0 + side + g + bw_, fx::f32 / n::f32,
-            (fx + shown)::f32 / n::f32, true);
+        val bottom: geom.Rect = geom.rect(x0, y0 + side + g, side, BAR);
+        val right:  geom.Rect = geom.rect(x0 + side + g, y0, BAR, side);
+        val sx:     opt[f32]  = bar(ui, "across", bottom, fx::f32 / n::f32, (fx + shown)::f32 / n::f32, true);
         if (sel sx.some) { b.cx = (sx.some * n::f32)::i64 - r; }
-        val vx: f32      = x0 + side + g;
-        val sy: opt[f32] = bar(ui, "down", vx, y0, vx + bw_, y0 + side, fy::f32 / n::f32, (fy + shown)::f32 / n::f32, false);
+        val sy: opt[f32] = bar(ui, "down", right, fy::f32 / n::f32, (fy + shown)::f32 / n::f32, false);
         if (sel sy.some) { b.cy = (sy.some * n::f32)::i64 - r; }
     }
 
@@ -364,11 +354,11 @@ fun wide_weights(ui: *bctx.Context, l: look.Look, b: *brush.Brush, k: *kernel.Ke
 }
 
 # the zoom, brush weight and symmetry of the wide grid
-fun brush_controls(ui: *bctx.Context, l: look.Look, b: *brush.Brush, k: *kernel.Kernel) {
+fun brush_controls(ui: *bui.Ui, l: look.Look, b: *brush.Brush, k: *kernel.Kernel) {
     val n:   i64   = 2 * k.radius::i64 + 1;
-    val w:   f32   = column(ui);
-    val fit: f32   = wide_cell(ui, w, 0, n);
-    val c:   f32   = wide_cell(ui, w, b.zoom, n);
+    val w:   f32   = layout.avail(ui).w;
+    val fit: f32   = wide_cell(w, 0, n);
+    val c:   f32   = wide_cell(w, b.zoom, n);
     var num: [24]u8;
     var o:   usize = 0;
     if (b.zoom == 0) { o = text.buf_str(?num[0], 0, "fit"); }
@@ -382,13 +372,13 @@ fun brush_controls(ui: *bctx.Context, l: look.Look, b: *brush.Brush, k: *kernel.
     num[o] = 0;
     val z: i32 = stepper(ui, "Zoom", ?num[0]);
     # a level adds nothing once a cell is as large as it gets
-    if (z > 0 && b.zoom < brush.ZOOMS && c < bctx.px(ui, CELL)) {
+    if (z > 0 && b.zoom < brush.ZOOMS && c < CELL) {
         b.zoom = b.zoom + 1;
-        for (b.zoom < brush.ZOOMS && bctx.px(ui, brush.zoom_cell(b.zoom)) <= c) { b.zoom = b.zoom + 1; }
+        for (b.zoom < brush.ZOOMS && brush.zoom_cell(b.zoom) <= c) { b.zoom = b.zoom + 1; }
     }
     if (z < 0 && b.zoom > 0) {
         b.zoom = b.zoom - 1;
-        for (b.zoom > 0 && bctx.px(ui, brush.zoom_cell(b.zoom)) <= fit) { b.zoom = b.zoom - 1; }
+        for (b.zoom > 0 && brush.zoom_cell(b.zoom) <= fit) { b.zoom = b.zoom - 1; }
     }
 
     num[text.buf_i64(?num[0], 0, b.weight::i64)] = 0;
@@ -401,7 +391,7 @@ fun brush_controls(ui: *bctx.Context, l: look.Look, b: *brush.Brush, k: *kernel.
     syms[1] = "4-fold";
     syms[2] = "8-fold";
     look.note(ui, l, "Symmetry");
-    bw.segmented(ui, ?syms[0], 3, ?b.sym);
+    segmented(ui, ?syms[0], 3, ?b.sym);
 }
 
 # a labelled sum list for a wide kernel's set
@@ -413,31 +403,33 @@ fun brush_controls(ui: *bctx.Context, l: look.Look, b: *brush.Brush, k: *kernel.
 # m:    the set, replaced when a list is entered
 # most: the greatest sum the kernel reaches
 # ret:  whether the set was replaced
-fun sum_list(ui: *bctx.Context, lk: look.Look, s: *sumlist.SumList, name: str, m: *kernel.Sums, most: usize) bool {
+fun sum_list(ui: *bui.Ui, lk: look.Look, s: *sumlist.SumList, name: str, m: *kernel.Sums, most: usize) bool {
     var lb: [64]u8;
     var o:  usize = text.buf_str(?lb[0], 0, name);
     o     = text.buf_str(?lb[0], o, " sums, 0 to ");
     o     = text.buf_u64(?lb[0], o, most::u64);
     lb[o] = 0;
     look.note(ui, lk, ?lb[0]);
-    var ed:  bool = false;
-    val did: u8   = bw.text_field(ui, name, ?s.field, "none, or like 34-45, 58");
-    val id:  u64  = bctx.id_of(ui, name);
-    if ((did & blit.field.ENTERED) != 0) {
+    var ed: bool = false;
+    bui.push_id(ui, name);
+    val did: bui.Response = entry.input(ui, "##sums", ?s.field, "none, or like 34-45, 58", sumlist.list_char);
+    bui.pop_id(ui);
+    if (did.clicked) {
         val got: opt[kernel.Sums] = sumlist.enter(s, most);
         if (sel got.some) {
+            bui.unfocus(ui);
             if (!kernel.same_sums(?got.some, m)) {
                 @m = got.some;
                 ed = true;
             }
         }
         # a refused list stays in the field to be put right
-        or { bctx.focus(ui, id); }
+        or { bui.focus(ui, did.id); }
     }
-    or ((did & blit.field.EDITED) != 0) { sumlist.edited(s, most); }
+    or (did.changed) { sumlist.edited(s, most); }
     # an entered set runs from the next frame, so this one leaves the field as enter set it
-    if ((did & blit.field.ENTERED) == 0 && !bctx.focused(ui, id)) { sumlist.sync(s, m, most); }
-    if (s.error != nil)                                           { look.line(ui, lk.small, s.error, theme.WARN); }
+    if (!did.clicked && !bui.focused(ui, did.id)) { sumlist.sync(s, m, most); }
+    if (s.error != nil)                           { look.line(ui, lk.small, s.error, theme.WARN); }
     ret ed;
 }
 
@@ -447,7 +439,7 @@ fun sum_list(ui: *bctx.Context, lk: look.Look, s: *sumlist.SumList, name: str, m
 # l:  cellar's look
 # a:  application state
 # s:  the world as shown, whose kernel is edited
-pub fun panel(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+pub fun panel(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     # edits go to a copy, which replaces the rule when the frame applies commands
     var copy: rule.Rule = @world.rule(s);
     var ed:   bool      = false;
@@ -462,13 +454,10 @@ pub fun panel(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
     var on: usize = rule.PRESET_COUNT;
     if (sel m.some) { on = m.some; }
     look.heading(ui, l, "Presets");
-    val hit: usize = bw.button_grid(ui, ?labels[0], rule.PRESET_COUNT, 2, on);
-    # a long name is cut to fit its button, and reads whole in its tooltip
-    i = 0;
-    for (i < rule.PRESET_COUNT) {
-        look.key_tip(ui, labels[i], labels[i]);
-        i = i + 1;
-    }
+    val body: Font = ui.theme.font;
+    ui.theme.font = l.small;
+    val hit: usize = look.choice(ui, "presets", ?labels[0], rule.PRESET_COUNT, 2, on);
+    ui.theme.font = body;
     if (hit < rule.PRESET_COUNT) {
         copy = rule.preset_rule(hit);
         ed   = true;
@@ -476,7 +465,7 @@ pub fun panel(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
 
     var rb: [rule.DISPLAY_MAX + 1]u8;
     look.heading(ui, l, "Rule");
-    look.line(ui, blit.font.STYLE_BODY, world.rule_string(s, ?rb[0]), theme.ACCENT);
+    look.line(ui, ui.theme.font, world.rule_string(s, ?rb[0]), theme.ACCENT);
     rule_field(ui, l, a, s);
 
     val k: *kernel.Kernel = rule.view[kernel.Kernel](?copy, ?kernel.FAMILY);
@@ -491,20 +480,22 @@ pub fun panel(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
 # l:  cellar's look
 # a:  application state
 # s:  the world as shown
-fun rule_field(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
+fun rule_field(ui: *bui.Ui, l: look.Look, a: *app.App, s: *world.Shown) {
     val t:   *ruletext.RuleText = ?a.rule_text;
-    val did: u8                 = bw.text_field(ui, "rule string", ?t.field, "Rule, like B3/S23 or R2,C0,S2-3,B3");
-    val id:  u64                = bctx.id_of(ui, "rule string");
-    if ((did & blit.field.ENTERED) != 0) {
+    val did: bui.Response       = field.field(ui, "###rule string", ?t.field, "Rule, like B3/S23 or R2,C0,S2-3,B3");
+    if (did.clicked) {
         val r: opt[rule.Rule] = ruletext.enter(t);
-        if (sel r.some) { app.submit(a, command.Command.rule{r.some}); }
+        if (sel r.some) {
+            bui.unfocus(ui);
+            app.submit(a, command.Command.rule{r.some});
+        }
         # a refused string stays in the field to be put right
-        or { bctx.focus(ui, id); }
+        or { bui.focus(ui, did.id); }
     }
-    or ((did & blit.field.EDITED) != 0) { ruletext.edited(t); }
+    or (did.changed) { ruletext.edited(t); }
     # an entered rule runs from the next frame, so this one leaves the field as enter set it
-    if ((did & blit.field.ENTERED) == 0 && !bctx.focused(ui, id)) { ruletext.sync(t, world.rule(s)); }
-    if (t.error != nil)                                           { look.line(ui, l.small, t.error, theme.WARN); }
+    if (!did.clicked && !bui.focused(ui, did.id)) { ruletext.sync(t, world.rule(s)); }
+    if (t.error != nil)                           { look.line(ui, l.small, t.error, theme.WARN); }
 }
 
 # the weighted kernel's radius, weights and sums
@@ -514,14 +505,14 @@ fun rule_field(ui: *bctx.Context, l: look.Look, a: *app.App, s: *world.Shown) {
 # a:   application state, holding the wide editor's brush and lists
 # k:   the kernel, edited in place
 # ret: whether anything was edited
-fun kernel_editor(ui: *bctx.Context, l: look.Look, a: *app.App, k: *kernel.Kernel) bool {
+fun kernel_editor(ui: *bui.Ui, l: look.Look, a: *app.App, k: *kernel.Kernel) bool {
     val b:  *brush.Brush = ?a.brush;
     var ed: bool         = false;
     # a stroke shows what it has painted, and applies it as one edit once the button is up
     if (b.stroke && b.pending.radius != k.radius) { b.stroke = false; }
     if (b.stroke) {
         @k = b.pending;
-        if (binp.held(ui.in, binp.BUTTON_LEFT) == 0) {
+        if (!io.held(?ui.in, io.BUTTON_LEFT)) {
             b.stroke = false;
             ed       = true;
         }
@@ -538,7 +529,7 @@ fun kernel_editor(ui: *bctx.Context, l: look.Look, a: *app.App, k: *kernel.Kerne
     var acts: [2]str;
     acts[0] = "Clear weights";
     acts[1] = "Moore";
-    val hit: usize = bw.buttons(ui, ?acts[0], 2);
+    val hit: usize = look.choice(ui, "weights", ?acts[0], 2, 2, 2);
     if (hit == 0) {
         clear_weights(k);
         ed = true;

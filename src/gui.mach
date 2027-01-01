@@ -12,9 +12,9 @@
 # never also a press of a control, and tab is cellar's, not blit's keyboard
 # navigation. cellar draws every frame, so the frame never asks to sleep.
 
-use bctx: blit.context;
-use binp: blit.input;
-use blit.lib.blit;
+use binp: blit.core.io;
+use blit.core.text;
+use bctx: blit.core.ui;
 use boom.context.Context;
 use boom.context.Wake;
 use boom.context.context_wake;
@@ -22,15 +22,12 @@ use boom.event.Event;
 use gfx: boom.graphics;
 use cellar.look;
 use allo: std.allocator;
-use std.allocator.page;
 use std.chrono.duration.SECOND;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
-use std.types.option.opt;
 use std.types.result.res;
-use std.types.size.usize;
 
 # the interface face, a DejaVu Sans subset (res/fonts/LICENSE-DejaVu)
 #[embed("../res/fonts/DejaVuSans-subset.ttf")]
@@ -51,10 +48,10 @@ val MADE_ALL:      u8 = 4;
 # glyphs:   the face as the context's glyph source
 # renderer: draws the context's frame in a boom pass
 # input:    the context's frame input, kept from the window's events
-# look:     the text style and class cellar's look added
+# look:     the small font for captions and readouts
 # made:     how far init got, a MADE_*
 pub rec Gui {
-    ui:       bctx.Context;
+    ui:       bctx.Ui;
     typeface: gfx.Typeface;
     glyphs:   gfx.BlitGlyphs;
     renderer: gfx.BlitRenderer;
@@ -76,7 +73,7 @@ pub fun init(g: *Gui, a: *allo.Allocator, d: *gfx.Device, ctx: *Context) bool {
     if (sel tf.err) { ret false; }
     g.typeface = tf.ok;
     g.made     = MADE_TYPEFACE;
-    val gs: res[gfx.BlitGlyphs, gfx.Error] = gfx.blit_glyphs(a, ?g.typeface, look.BODY_PX, gfx.FontSizeMode.line_height{},
+    val gs: res[gfx.BlitGlyphs, gfx.Error] = gfx.blit_glyphs(a, ?g.typeface, gfx.FontSizeMode.line_height{},
         gfx.FontRaster.smooth{});
     if (sel gs.err) { ret false; }
     g.glyphs = gs.ok;
@@ -84,10 +81,8 @@ pub fun init(g: *Gui, a: *allo.Allocator, d: *gfx.Device, ctx: *Context) bool {
     val made: err[allo.Error] = bctx.init(?g.ui, a);
     if (sel made.err) { ret false; }
     g.made = MADE_CONTEXT;
-    bctx.set_glyph_source(?g.ui, gfx.blit_glyphs_source(?g.glyphs));
-    val l: opt[look.Look] = look.apply(?g.ui);
-    if (sel l.none) { ret false; }
-    g.look = l.some;
+    text.set_face(?g.ui.text, gfx.blit_glyphs_source(?g.glyphs));
+    g.look = look.apply(?g.ui);
     val br: res[gfx.BlitRenderer, gfx.Error] = gfx.blit_renderer(d, ?g.ui);
     if (sel br.err) { ret false; }
     g.renderer = br.ok;
@@ -110,7 +105,7 @@ pub fun dnit(g: *Gui) {
 
 # whether a field holds the keyboard, so cellar's key bindings stay quiet
 pub fun typing(g: *Gui) bool {
-    ret bctx.typing(?g.ui);
+    ret g.ui.out.ime;
 }
 
 # start the frame's input on the context's clock
@@ -128,18 +123,12 @@ pub fun fold(g: *Gui, e: Event) {
 
 # keep only the pointer's button events, so the keyboard stays cellar's
 fun pointer_only(in: *binp.Input) {
-    var kept: usize = 0;
-    var i:    usize = 0;
-    for (i < in.events.len) {
-        val e: binp.Event = in.events.data[i];
-        if (sel e.down || sel e.up) {
-            in.events.data[kept] = e;
-            kept                 = kept + 1;
-        }
-        i = i + 1;
-    }
-    in.events.len = kept;
-    in.paste      = nil;
+    in.keys    = nil;
+    in.nkeys   = 0;
+    in.text    = nil;
+    in.preedit = nil;
+    in.caret   = 0;
+    in.paste   = nil;
 }
 
 # begin the interface's frame over a screen of sw by sh pixels at an interface scale
@@ -150,16 +139,16 @@ fun pointer_only(in: *binp.Input) {
 # scale:   the interface scale, 1 for 100%
 # pointer: whether the pointer belongs to a user; without one nothing is under it
 pub fun begin(g: *Gui, sw: f32, sh: f32, scale: f32, pointer: bool) {
-    if (!bctx.typing(?g.ui)) { pointer_only(?g.input.input); }
-    var in: binp.Input = g.input.input;
-    if (!pointer) { in.present = 0; }
+    var in: binp.Input = gfx.blit_input_end(?g.input);
+    if (!typing(g)) { pointer_only(?in); }
+    if (!pointer)   { in.present = false; }
     bctx.set_scale(?g.ui, scale);
     bctx.begin(?g.ui, in, sw, sh);
 }
 
 # the wheel's travel this frame in notches, positive turned away from the user
 pub fun notches(g: *Gui) f32 {
-    ret g.ui.in.wheel / g.input.wheel_step;
+    ret -g.ui.in.wheel.y;
 }
 
 # end the frame and answer what it asks of the window: the clipboard, the
@@ -168,8 +157,7 @@ pub fun notches(g: *Gui) f32 {
 # g:   the host
 # ctx: the context whose window it serves
 pub fun end(g: *Gui, ctx: *Context) {
-    bctx.end(?g.ui);
-    val served: err[allo.Error] = gfx.blit_input_serve(?g.input, ?g.ui, ctx);
+    val served: err[allo.Error] = gfx.blit_input_serve(?g.input, bctx.end(?g.ui), ctx);
     context_wake(ctx, Wake.now{});
 }
 
@@ -182,24 +170,12 @@ pub fun draw(g: *Gui, p: *gfx.Pass) err[gfx.Error] {
     ret gfx.blit_draw(?g.renderer, p);
 }
 
-# the small text style, for headings, notes and readouts
-pub fun small(g: *Gui) u32 {
-    ret g.look.small;
-}
-
 test pointer_only__keeps_the_buttons_and_drops_the_keyboard {
-    var a:    allo.Allocator;
-    val made: err[allo.Error] = page.make(?a);
-    if (sel made.err) { ret 1; }
-    var in: binp.Input;
-    binp.init(?in, ?a);
-    binp.type_text(?in, 'q');
-    binp.press_button(?in, binp.BUTTON_LEFT, 1.0, 2.0);
-    binp.press_key(?in, binp.KEY_TAB, 0);
-    binp.release_button(?in, binp.BUTTON_LEFT, 1.0, 2.0);
+    var tab: binp.Key   = binp.Key{code: binp.KEY_TAB};
+    var in:  binp.Input = binp.Input{pressed: binp.BUTTON_LEFT, released: binp.BUTTON_LEFT, keys: ?tab, nkeys: 1,
+        text: "q", preedit: "ab", caret: 1, paste: "p"};
     pointer_only(?in);
-    if (in.events.len != 2)                                       { ret 2; }
-    if (!sel in.events.data[0].down || !sel in.events.data[1].up) { ret 3; }
-    binp.free(?in);
+    if (in.pressed != binp.BUTTON_LEFT || in.released != binp.BUTTON_LEFT)                                          { ret 1; }
+    if (in.keys != nil || in.nkeys != 0 || in.text != nil || in.preedit != nil || in.caret != 0 || in.paste != nil) { ret 2; }
     ret 0;
 }

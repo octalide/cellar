@@ -1,0 +1,107 @@
+# cellar's single-line fields with restricted alphabets
+
+use blit.core.ui;
+use blit.widgets.field;
+use blit.widgets.probe;
+use kernel: cellar.rules.weighted;
+use allo:   std.allocator;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# replace the text, keeping the terminator even when clearing a field
+# ---
+# b: the field's storage
+# s: the text to show
+pub fun set(b: *field.Buffer, s: str) {
+    field.remove(b, 0, b.len);
+    field.insert(b, 0, s, str_len(s));
+}
+
+# keep only accepted ASCII bytes before blit applies the selection and capacity
+# ---
+# s:      text typed or pasted
+# dst:    scratch for the longest sum list and its terminator
+# accept: predicate for one ASCII character
+# ret:    the accepted text, nil for none
+fun filtered(s: str, dst: *u8, accept: fun(u32) bool) str {
+    if (s == nil) { ret nil; }
+    var i: usize = 0;
+    var n: usize = 0;
+    for (s[i] != 0 && n < kernel.LIST_MAX) {
+        if (s[i] < 128 && accept(s[i]::u32)) {
+            dst[n] = s[i];
+            n      = n + 1;
+        }
+        i = i + 1;
+    }
+    if (n == 0) { ret nil; }
+    dst[n] = 0;
+    ret dst;
+}
+
+# offer filtered input only to this widget, never to the rest of the frame
+# ---
+# u:      the interface
+# key:    label and identity
+# buf:    the field's storage
+# hint:   placeholder for an empty field
+# accept: accepted characters, nil for free text
+# ret:    the field's response
+pub fun input(u: *ui.Ui, key: str, buf: *field.Buffer, hint: str, accept: fun(u32) bool) ui.Response {
+    val typed: str = u.in.text;
+    val paste: str = u.in.paste;
+    if (accept == nil || (typed == nil && paste == nil)) { ret field.field(u, key, buf, hint); }
+
+    var t: [kernel.LIST_MAX + 1]u8;
+    var p: [kernel.LIST_MAX + 1]u8;
+    u.in.text  = filtered(typed, ?t[0], accept);
+    u.in.paste = filtered(paste, ?p[0], accept);
+    if (paste != nil && u.in.paste == nil) {
+        val e: *field.Edit = ui.get[field.Edit](u, ui.id(u, key));
+        e.paste = false;
+    }
+    val rs: ui.Response = field.field(u, key, buf, hint);
+    u.in.text  = typed;
+    u.in.paste = paste;
+    ret rs;
+}
+
+#[testing]
+fun digit(c: u32) bool {
+    ret c >= '0' && c <= '9';
+}
+
+test input__filters_only_the_fields_own_text_and_keeps_a_selection_on_rejected_paste {
+    var a: allo.Allocator;
+    var u: ui.Ui;
+    if (!probe.open(?u, ?a)) { ret 1; }
+    fin { ui.free(?u); }
+    var bytes: [8]u8;
+    var b:     field.Buffer = field.buffer(?bytes[0], $length_of(bytes));
+    set(?b, "42");
+
+    probe.begin(?u, 0.0, probe.Step{});
+    val id: u64 = ui.id(?u, "number");
+    ui.focus(?u, id);
+    val e: *field.Edit = ui.get[field.Edit](?u, id);
+    e.caret    = b.len;
+    e.paste    = true;
+    u.in.paste = "abc";
+    val refused: ui.Response = input(?u, "number", ?b, nil, digit);
+    if (refused.changed || e.paste || !str_equals(field.as_str(?b), "42")) { ret 2; }
+    if (e.anchor != 0 || e.caret != 2 || !str_equals(u.in.paste, "abc"))   { ret 3; }
+    ui.end(?u);
+
+    probe.begin(?u, 0.1, probe.Step{text: "b7"});
+    ui.get[field.Edit](?u, id).paste = true;
+    u.in.paste                       = "1x3";
+    val accepted: ui.Response = input(?u, "number", ?b, nil, digit);
+    if (!accepted.changed || !str_equals(field.as_str(?b), "137"))      { ret 4; }
+    if (!str_equals(u.in.text, "b7") || !str_equals(u.in.paste, "1x3")) { ret 5; }
+    ui.end(?u);
+}

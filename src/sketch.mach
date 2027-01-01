@@ -10,9 +10,10 @@
 # only when the cells or the orientation change, which the stamp a pattern
 # carries tells (pattern.Pattern.seen). the stamp's ghost is drawn over the
 # world into boom's pass (cellar.paint), and the draw section's preview by blit
-# as an image, which takes its texels premultiplied.
+# as an image. both take straight alpha: boom premultiplies a blit image
+# when sampling it.
 
-use blit.lib.blit;
+use blit.core.geom;
 use gfx: boom.graphics;
 use boom.graphics.renderer.pass_draw_sprite_filtered;
 use cellar.paint;
@@ -51,7 +52,6 @@ val KNEE:  f32 = 0.2;
 # ah:     atlas height in texels
 # lx:     each level's left edge in the atlas
 # ly:     each level's top edge
-# premul: the texels are written premultiplied, as blit samples them
 pub rec Sketch {
     tex:    gfx.Texture;
     made:   bool;
@@ -65,7 +65,6 @@ pub rec Sketch {
     ah:     usize;
     lx:     [LEVELS]usize;
     ly:     [LEVELS]usize;
-    premul: bool;
 }
 
 # the sketches the interface keeps, and the stamps it gives patterns
@@ -85,13 +84,11 @@ pub rec Sketches {
 
 # start with no atlas
 pub fun init(s: *Sketches, a: *allo.Allocator, d: *gfx.Device) {
-    s.a              = a;
-    s.d              = d;
-    s.next           = 0;
-    s.preview.made   = false;
-    s.preview.premul = true;
-    s.ghost.made     = false;
-    s.ghost.premul   = false;
+    s.a            = a;
+    s.d            = d;
+    s.next         = 0;
+    s.preview.made = false;
+    s.ghost.made   = false;
 }
 
 fun drop(s: *Sketches, k: *Sketch) {
@@ -188,8 +185,7 @@ fun halve(k: *Sketch, l: usize, src: *u32, dst: *u32) {
     }
 }
 
-# write level l's counts into the atlas as white at the density they show,
-# premultiplied when the sketch asks for it
+# write level l's counts into the atlas as white at the density they show
 fun fill(k: *Sketch, l: usize, counts: *u32, px: *u8) {
     val span: usize = k.k << l;
     val lw:   usize = side(k.w, k.k, l);
@@ -207,11 +203,9 @@ fun fill(k: *Sketch, l: usize, counts: *u32, px: *u8) {
                 if (cw > span) { cw = span; }
                 val at:    usize = ((k.ly[l] + y) * k.aw + k.lx[l] + x) * 4;
                 val alpha: u8    = (cover(n::f32 / (cw * ch)::f32) * 255.0 + 0.5)::u8;
-                var white: u8    = 255;
-                if (k.premul) { white = alpha; }
-                px[at]     = white;
-                px[at + 1] = white;
-                px[at + 2] = white;
+                px[at]     = 255;
+                px[at + 1] = 255;
+                px[at + 2] = 255;
                 px[at + 3] = alpha;
             }
             x = x + 1;
@@ -310,22 +304,30 @@ pub fun draw(d: *paint.Paint, s: *Sketches, k: *Sketch, p: *pattern.Pattern, o: 
     pass_draw_sprite_filtered(d.pass, opt[*gfx.Texture].some{?k.tex}, dest, src.some, paint.col(d, hex, alpha), gfx.TextureFilter.nearest{});
 }
 
-# p laid down in orientation o as a blit image from k's atlas, at ppc pixels
+# the part of an atlas to draw with blit.core.draw.image
+# ---
+# tex: boom's texture handle with nearest sampling
+# uv:  the level's bounds in normalized texture coordinates
+pub rec Image {
+    tex: u64;
+    uv:  geom.Rect;
+}
+
+# p laid down in orientation o as a blit image from k's atlas, at ppc device pixels
 # a cell, building the atlas first when p changed since; blit stretches it
 # over the pattern's w by h cells
 # ---
 # s:   the sketches
-# k:   the sketch this image keeps, written premultiplied
+# k:   the sketch this image keeps
 # p:   the pattern
 # o:   orientation, below pattern.ORIENT_COUNT
 # ppc: pixels a cell
 # ret: the image, which stays valid until p or o changes, or none when there is nothing to draw
-pub fun image(s: *Sketches, k: *Sketch, p: *pattern.Pattern, o: u8, ppc: f32) opt[blit.draw.Image] {
+pub fun image(s: *Sketches, k: *Sketch, p: *pattern.Pattern, o: u8, ppc: f32) opt[Image] {
     val src: opt[gfx.Rect] = source(s, k, p, o, ppc);
-    if (sel src.none) { ret opt[blit.draw.Image].none{}; }
+    if (sel src.none) { ret opt[Image].none{}; }
     val r: gfx.Rect = src.some;
-    ret opt[blit.draw.Image].some{blit.draw.Image{tex: gfx.blit_texture(?k.tex), u0: r.x, v0: r.y, u1: r.x + r.w, v1: r.y + r.h,
-        filter: blit.draw.FILTER_NEAREST}};
+    ret opt[Image].some{Image{tex: gfx.blit_texture(?k.tex, gfx.TextureFilter.nearest{}), uv: geom.rect(r.x, r.y, r.w, r.h)}};
 }
 
 test layout__stacks_the_halved_levels_beside_level_zero {

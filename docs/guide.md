@@ -221,7 +221,9 @@ at the sides, grouped by purpose:
 
 Each panel is a window that can be docked at either side, tabbed with another,
 floated or closed, and the panels menu reopens a closed one or resets the
-layout. The layout is kept with the settings.
+layout. The layout is kept with the settings. When upgrading from 0.13.2 or
+earlier, panels return to their default positions once. The new version of
+blit uses a different layout format. Other settings carry over.
 
 ## Settings and data
 

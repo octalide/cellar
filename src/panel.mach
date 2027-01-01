@@ -9,18 +9,21 @@
 # world's: it holds no panel, shows the world through and takes its share of
 # the space as the panels around it give theirs up or are dragged wider.
 #
-# the layout lives in blit's state store, which the settings keep (persist,
-# keep) and restore at startup (restore), the docks' sizes with it. with no
-# layout to restore, or on reset, the default one is built: patterns and files
-# tabbed left of the world, rule, world and view tabbed right of it over the
-# stats, and the settings floating, closed.
+# the settings keep the layout from blit's state store and restore it at
+# startup, the docks' sizes with it. with no layout to restore, or on reset,
+# the default one is built: patterns and files tabbed left of the world,
+# rule, world and view tabbed right of it over the stats, and the settings
+# floating, closed.
 
-use bctx:  blit.context;
-use bdock: blit.dock;
-use bid:   blit.id;
-use blit.lib.blit;
-use bst: blit.state;
-use bw:  blit.widget;
+use blit.core.geom;
+use bid: blit.core.id;
+use blit.core.layout;
+use blit.core.state;
+use bctx: blit.core.ui;
+use blit.widgets.dock;
+use blit.widgets.persist;
+use blit.widgets.scroll;
+use blit.widgets.window;
 use cellar.app;
 use cellar.arrange;
 use cellar.kedit;
@@ -30,25 +33,20 @@ use cellar.paths;
 use cellar.render;
 use cellar.sketch;
 use cellar.world;
-use allo: std.allocator;
-use std.allocator.page;
+use std.collections.vector;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.error.err;
 use std.types.option.opt;
-use std.types.result.res;
 use std.types.size.usize;
-use std.types.string;
 use std.types.string.str;
-use toml.error.TomlError;
 
 # unscaled width of a side of the default layout
 val WIDTH: f32 = 300.0;
 # the most of the space's width a side of the default layout takes
 val WIDTH_SHARE: f32 = 0.3;
 # the stats' share of the right side's height in the default layout
-val STATS_SHARE: f32 = 0.4;
+val STATS_SHARE: f32 = 0.33;
 # the dock space's key
 val SPACE: str = "dock";
 
@@ -70,17 +68,19 @@ pub val COUNT:    usize = 7;
 
 # what a panel draws from
 # ---
-# l:  cellar's look
-# a:  application state
-# s:  the world as shown
-# p:  the data directory
-# sk: the sketches large patterns are drawn from
+# l:    cellar's look
+# a:    application state
+# s:    the world as shown
+# p:    the data directory
+# sk:   the sketches large patterns are drawn from
+# body: the current page's scroll area, set by draw
 pub rec Scene {
-    l:  look.Look;
-    a:  *app.App;
-    s:  *world.Shown;
-    p:  *paths.Paths;
-    sk: *sketch.Sketches;
+    l:    look.Look;
+    a:    *app.App;
+    s:    *world.Shown;
+    p:    *paths.Paths;
+    sk:   *sketch.Sketches;
+    body: scroll.Scroll;
 }
 
 # a panel
@@ -97,43 +97,44 @@ pub rec Panel {
     shut:  bool;
     w:     f32;
     h:     f32;
-    page:  fun(*bctx.Context, *Scene);
+    page:  fun(*bctx.Ui, *Scene);
 }
 
-fun patterns_page(ui: *bctx.Context, sc: *Scene) {
+fun patterns_page(ui: *bctx.Ui, sc: *Scene) {
     arrange.patterns(ui, sc.l, sc.a, sc.s, sc.sk);
 }
 
-fun files_page(ui: *bctx.Context, sc: *Scene) {
+fun files_page(ui: *bctx.Ui, sc: *Scene) {
     pages.files_page(ui, sc.l, sc.a, sc.p);
 }
 
-fun rule_page(ui: *bctx.Context, sc: *Scene) {
+fun rule_page(ui: *bctx.Ui, sc: *Scene) {
     kedit.panel(ui, sc.l, sc.a, sc.s);
 }
 
 # the world page, and the section a tool's controls are in brought to the
 # panel's top once it has drawn and measured where that is
-fun world_page(ui: *bctx.Context, sc: *Scene) {
-    val a:  *app.App = sc.a;
-    var at: [app.WORLD_SECTIONS]f32;
+fun world_page(ui: *bctx.Ui, sc: *Scene) {
+    val a:   *app.App = sc.a;
+    val top: f32      = layout.avail(ui).y;
+    var at:  [app.WORLD_SECTIONS]f32;
     pages.world_page(ui, sc.l, a, sc.s, ?at[0]);
     if (a.reveal < app.WORLD_SECTIONS) {
-        bst.get[bw.Scroll](ui, bid.child(id(WORLD), "#body")).offset = at[a.reveal];
-        a.reveal                                                     = app.WORLD_SECTIONS;
+        scroll.scroll_by(ui, sc.body, top + at[a.reveal] - sc.body.rect.y);
+        a.reveal = app.WORLD_SECTIONS;
         bctx.redraw(ui);
     }
 }
 
-fun view_page(ui: *bctx.Context, sc: *Scene) {
+fun view_page(ui: *bctx.Ui, sc: *Scene) {
     pages.view_page(ui, sc.l, sc.a, sc.s);
 }
 
-fun stats_page(ui: *bctx.Context, sc: *Scene) {
+fun stats_page(ui: *bctx.Ui, sc: *Scene) {
     pages.stats_page(ui, sc.l, sc.a, sc.s);
 }
 
-fun settings_page(ui: *bctx.Context, sc: *Scene) {
+fun settings_page(ui: *bctx.Ui, sc: *Scene) {
     pages.settings_page(ui, sc.l, sc.a, sc.s);
 }
 
@@ -150,145 +151,171 @@ pub fun panel(i: usize) Panel {
 
 # a panel's window id, which its title keys at the interface's root
 pub fun id(i: usize) u64 {
-    ret bid.of_label(bid.ROOT, panel(i).title);
+    ret bid.of(bid.ROOT, panel(i).title);
+}
+
+# blit owns each window's geometry, but the caller owns its close button's
+# flag. keep that flag under the same id, pinned even while Tab hides the ui.
+# ---
+# open: the panel is open, whether or not its tab is in front
+rec Visibility {
+    open: bool;
+}
+
+# blit's layout kinds plus the panels' open flags
+val KINDS: usize = $length_of(persist.LAYOUT) + 1;
+
+# the records to keep or restore together
+# ---
+# ret: the layout extended with the panel flags
+fun kinds() [KINDS]persist.Kind {
+    var ks: [KINDS]persist.Kind;
+    var i:  usize = 0;
+    for (i < $length_of(persist.LAYOUT)) {
+        ks[i] = persist.LAYOUT[i];
+        i     = i + 1;
+    }
+    ks[i] = persist.Kind{name: "cellar.panel", kind: $type_id(Visibility), size: $size_of(Visibility), align: $align_of(Visibility)};
+    ret ks;
+}
+
+# the flag passed to window.begin, seeded from the panel on first use
+# ---
+# ui:  the interface
+# i:   the panel index
+# ret: its stored flag
+fun visibility(ui: *bctx.Ui, i: usize) *Visibility {
+    val key:  u64         = id(i);
+    val have: *Visibility = state.find_of[Visibility](?ui.store, key);
+    if (have != nil) { ret have; }
+
+    val v: *Visibility = bctx.get[Visibility](ui, key);
+    v.open = !panel(i).shut;
+    state.pin[Visibility](?ui.store, key, true);
+    ret v;
 }
 
 # whether a panel is open
-pub fun shown(ui: *bctx.Context, i: usize) bool {
-    ret bst.get[bw.WindowState](ui, id(i)).closed == 0;
+pub fun shown(ui: *bctx.Ui, i: usize) bool {
+    ret visibility(ui, i).open;
 }
 
-# open or close a panel; opening one shows the panels if Tab hid them
-pub fun show(ui: *bctx.Context, a: *app.App, i: usize, on: bool) {
-    val st: *bw.WindowState = bst.get[bw.WindowState](ui, id(i));
-    st.closed = 1;
-    if (on) {
-        st.closed = 0;
-        a.panel   = 1;
-    }
+# open or close a panel. opening one shows the panels if Tab hid them
+pub fun show(ui: *bctx.Ui, a: *app.App, i: usize, on: bool) {
+    visibility(ui, i).open = on;
+    if (on) { a.panel = 1; }
     bctx.redraw(ui);
 }
 
-# keep every panel's window state while the panels are hidden, so the layout
-# the settings save holds them all
-fun hold(ui: *bctx.Context) {
-    var i: usize = 0;
-    for (i < COUNT) {
-        bst.pin[bw.WindowState](ui, id(i), 1);
-        i = i + 1;
-    }
-}
-
-# build the default layout in a space laid over an area, undocking every
-# panel and opening each as it starts
-fun relayout(ui: *bctx.Context, sid: u64, area: bctx.Area) {
-    var i: usize = 0;
-    for (i < COUNT) {
-        bdock.remove(ui, id(i));
-        val st: *bw.WindowState = bst.get[bw.WindowState](ui, id(i));
-        st.placed    = 0;
-        st.collapsed = 0;
-        st.closed    = 0;
-        if (panel(i).shut) { st.closed = 1; }
-        i = i + 1;
-    }
-    hold(ui);
-    # every leaf but the central node collapsed as its last panel left, so the
-    # central node is all the tree holds, unless a layout from elsewhere had
-    # none: then the space is forgotten and starts over from a new root
-    var mid: u64 = bdock.central(ui, sid);
-    if (mid == 0) {
-        bst.drop[bdock.SpaceState](ui, sid);
-        mid = bdock.central(ui, sid);
-    }
-    val aw:     f32 = area.x1 - area.x0;
-    val w:      f32 = side_width(bctx.scale_of(ui), aw);
-    val left:   u64 = bdock.split(ui, mid, bctx.Side.left{}, w / aw);
-    val right:  u64 = bdock.split(ui, mid, bctx.Side.right{}, w / (aw - w));
-    val stats:  u64 = bdock.split(ui, right, bctx.Side.bottom{}, STATS_SHARE);
-    var leaves: [3]u64;
-    leaves[HOME_LEFT]  = left;
-    leaves[HOME_RIGHT] = right;
-    leaves[HOME_STATS] = stats;
-    var first: [3]bool;
-    first[0] = true;
-    first[1] = true;
-    first[2] = true;
-    i        = 0;
-    for (i < COUNT) {
-        val h: u8 = panel(i).home;
-        if (h != HOME_FLOAT) { bdock.add(ui, leaves[h], id(i)); }
-        i = i + 1;
-    }
-    # each leaf shows its first tab, which adding the rest moved off
-    i = 0;
-    for (i < COUNT) {
-        val h: u8 = panel(i).home;
-        if (h != HOME_FLOAT && first[h]) {
-            bdock.select(ui, id(i));
-            first[h] = false;
-        }
-        i = i + 1;
-    }
-}
-
-# make the layout persist with the interface's state store: the dock spaces,
-# where each panel docks, and each window's place and open state
+# discard the space even if a failed load left only part of its tree. restart
+# the store walk after each drop, which can move the remaining entries.
 # ---
 # ui:  the interface
-# ret: ok, or the registry's refusal
-pub fun persist(ui: *bctx.Context) err[bst.Error] {
-    val d: err[bst.Error] = bdock.persist(ui);
-    if (sel d.err) { ret d; }
-    val w: err[bst.Error] = bw.persist_windows(ui);
-    if (sel w.err) { ret w; }
-    bst.keep[bw.WindowState](ui, 1);
-    ret err[bst.Error].ok{};
+# sid: the dock space id
+fun forget_space(ui: *bctx.Ui, sid: u64) {
+    state.drop[dock.Space](?ui.store, sid);
+    var cursor: usize = 0;
+    var key:    u64   = 0;
+    for {
+        val n: *dock.Node = state.next_raw(?ui.store, $type_id(dock.Node), ?cursor, ?key);
+        if (n == nil) { brk; }
+        if (n.space == sid) {
+            state.drop[dock.Node](?ui.store, key);
+            cursor = 0;
+        }
+    }
+}
+
+# build the default layout, opening each panel as it starts
+# ---
+# ui:   the interface
+# sid:  the dock space id
+# area: what the toolbar left for the docks
+fun relayout(ui: *bctx.Ui, sid: u64, area: geom.Rect) {
+    forget_space(ui, sid);
+    var i: usize = 0;
+    for (i < COUNT) {
+        dock.remove(ui, id(i));
+        window.forget(ui, panel(i).title);
+        visibility(ui, i).open = !panel(i).shut;
+        i                      = i + 1;
+    }
+
+    val mid:    u64 = dock.central(ui, sid);
+    val aw:     f32 = geom.max(area.w, 1.0);
+    val w:      f32 = geom.min(WIDTH, aw * WIDTH_SHARE);
+    var leaves: [3]u64;
+    leaves[HOME_LEFT]  = dock.split(ui, mid, dock.Side.left{}, w / aw);
+    leaves[HOME_RIGHT] = dock.split(ui, mid, dock.Side.right{}, w / (aw - w));
+    leaves[HOME_STATS] = dock.split(ui, leaves[HOME_RIGHT], dock.Side.bottom{}, STATS_SHARE);
+
+    # insert at the front in reverse so the first tab of each stack is shown
+    for (i > 0) {
+        i = i - 1;
+        val h: u8 = panel(i).home;
+        if (h != HOME_FLOAT) { dock.insert(ui, leaves[h], id(i), 0); }
+    }
+}
+
+# blit loads records independently. verify the links before it walks the
+# tree, including that the world's node is a reachable leaf.
+# ---
+# ui:     the interface
+# sp:     the loaded dock space
+# key:    the node to visit
+# parent: its expected parent, zero for the root
+# depth:  splits above this node, at most one per panel
+# found:  set on reaching the world's leaf
+# ret:    whether this subtree is intact
+fun valid_tree(ui: *bctx.Ui, sp: *dock.Space, key: u64, parent: u64, depth: usize, found: *bool) bool {
+    if (key == 0 || depth > COUNT) { ret false; }
+    val n: *dock.Node = state.find_of[dock.Node](?ui.store, key);
+    if (n == nil || n.parent != parent || n.space != bid.of(bid.ROOT, SPACE)) { ret false; }
+    if (n.a == 0) {
+        if (key == sp.central) { @found = true; }
+        ret n.b == 0;
+    }
+    ret n.a != n.b && valid_tree(ui, sp, n.a, key, depth + 1, found) && valid_tree(ui, sp, n.b, key, depth + 1, found);
 }
 
 # restore the layout the settings kept, or ask for the default one when they
 # kept none, it does not read or it has no place for the world
 # ---
-# ui: the interface, persisting (see persist)
+# ui: the interface, before the first frame
 # a:  application state, its settings loaded
-pub fun restore(ui: *bctx.Context, a: *app.App) {
+pub fun restore(ui: *bctx.Ui, a: *app.App) {
     a.relayout = true;
     if (a.layout.len == 0) { ret; }
-    val read: err[TomlError] = bst.load(ui, a.layout.data::str);
-    if (sel read.err) { ret; }
-    # a layout whose space has no central node leaves the world no place
-    if (bdock.central(ui, bctx.id_of(ui, SPACE)) == 0) { ret; }
-    hold(ui);
+
+    val ks: [KINDS]persist.Kind = kinds();
+    if (!persist.load_kinds(ui, ?ks[0], KINDS, a.layout.data, a.layout.len)) { ret; }
+    val sp:    *dock.Space = state.find_of[dock.Space](?ui.store, bid.of(bid.ROOT, SPACE));
+    var found: bool;
+    if (sp == nil || !valid_tree(ui, sp, sp.root, 0, 0, ?found) || !found) { ret; }
     a.relayout = false;
 }
 
 # keep the layout for the settings to save
 # ---
-# ui: the interface, persisting
+# ui: the interface
 # a:  application state
-pub fun keep(ui: *bctx.Context, a: *app.App) {
-    val doc: res[str, allo.Error] = bst.save(ui);
-    if (sel doc.err) { ret; }
-    app.keep_layout(a, doc.ok::*u8, string.str_len(doc.ok));
+pub fun keep(ui: *bctx.Ui, a: *app.App) {
+    val ks: [KINDS]persist.Kind = kinds();
+    vector.clear[u8](?a.layout);
+    if (!persist.save_kinds(ui, ?ks[0], KINDS, ?a.layout)) { vector.clear[u8](?a.layout); }
 }
 
-# the width of a side of the default layout at interface scale s in a space
-# sw wide
-fun side_width(s: f32, sw: f32) f32 {
-    var w: f32 = WIDTH * s;
-    if (w > sw * WIDTH_SHARE) { w = sw * WIDTH_SHARE; }
-    ret w;
-}
-
-# the whole pixels inside an area
-fun inside(r: bctx.Area) render.Port {
-    val x0: f32 = (r.x0 + 0.999)::i64::f32;
-    val y0: f32 = (r.y0 + 0.999)::i64::f32;
-    var w:  f32 = r.x1::i64::f32 - x0;
-    var h:  f32 = r.y1::i64::f32 - y0;
-    if (w < 1.0) { w = 1.0; }
-    if (h < 1.0) { h = 1.0; }
-    ret render.Port{x0: x0, y0: y0, w: w, h: h};
+# the whole device pixels inside a logical area
+# ---
+# r:     the world's area in the layout
+# scale: device pixels per logical pixel
+# ret:   the port, at least one pixel on each axis
+fun inside(r: geom.Rect, scale: f32) render.Port {
+    val x0: f32 = geom.ceil(r.x * scale);
+    val y0: f32 = geom.ceil(r.y * scale);
+    val w:  f32 = geom.floor(geom.right(r) * scale) - x0;
+    val h:  f32 = geom.floor(geom.bottom(r) * scale) - y0;
+    ret render.Port{x0: x0, y0: y0, w: geom.max(w, 1.0), h: geom.max(h, 1.0)};
 }
 
 # lay the dock space over what the toolbar left, and give its central node to
@@ -297,60 +324,55 @@ fun inside(r: bctx.Area) render.Port {
 # ---
 # ui:  the interface, its frame begun
 # a:   application state
-# ret: the world's port
-pub fun docks(ui: *bctx.Context, a: *app.App) render.Port {
-    val free: bctx.Area = bctx.free_area(ui);
-    val sid:  u64       = bctx.id_of(ui, SPACE);
+# ret: the world's port in device pixels
+pub fun docks(ui: *bctx.Ui, a: *app.App) render.Port {
+    val free: geom.Rect = layout.next(ui, layout.fill(), layout.fill());
+    val sid:  u64       = bctx.id(ui, SPACE);
     if (a.relayout) {
         relayout(ui, sid, free);
         a.relayout = false;
     }
-    if (a.panel == 0) { ret inside(free); }
-    bdock.space(ui, SPACE, free);
-    val mid: opt[bctx.Area] = bdock.central_area(ui, sid);
-    if (sel mid.some) { ret inside(mid.some); }
-    ret inside(free);
+    if (a.panel == 0) { ret inside(free, ui.scale); }
+    dock.space(ui, SPACE, free);
+    val mid: opt[geom.Rect] = dock.central_area(ui, sid);
+    if (sel mid.some) { ret inside(mid.some, ui.scale); }
+    ret inside(free, ui.scale);
 }
 
 # a tool taken up from the toolbar or a key brings its controls into view: the
 # world panel comes to the front of its dock with the tool's section open, if
 # the panel is open. a tool taken up in a panel is where it was chosen
-fun reveal(ui: *bctx.Context, a: *app.App) {
+fun reveal(ui: *bctx.Ui, a: *app.App) {
     if (a.tool == a.tool_seen) { ret; }
     a.tool_seen = a.tool;
     val k: usize = app.section_of(a.tool);
     if (k >= app.WORLD_SECTIONS || a.panel == 0 || !shown(ui, WORLD)) { ret; }
     a.world_open[k] = 1;
     a.reveal        = k;
-    bdock.select(ui, id(WORLD));
+    dock.select(ui, id(WORLD));
 }
 
 # draw the panels and apply their controls; call after docks
 # ---
 # ui: the interface
 # sc: what the panels draw from
-pub fun draw(ui: *bctx.Context, sc: *Scene) {
+pub fun draw(ui: *bctx.Ui, sc: *Scene) {
     val a:     *app.App = sc.a;
     var drawn: [COUNT]bool;
-    var i:     usize    = 0;
-    for (i < COUNT) {
-        drawn[i] = false;
-        i        = i + 1;
-    }
     reveal(ui, a);
-    i = 0;
+    var i: usize = 0;
     for (a.panel != 0 && i < COUNT) {
-        val p:   Panel         = panel(i);
-        val s:   f32           = bctx.scale_of(ui);
-        val w:   f32           = p.w * s;
-        val h:   f32           = p.h * s;
-        var win: bw.Window     = bw.window(p.title, (ui.sw - w) / 2.0, (ui.sh - h) / 3.0, w, h);
-        val wa:  bw.WindowArea = bw.begin_window(ui, win);
-        if (wa.body != 0) {
+        val p:   Panel       = panel(i);
+        val r:   geom.Rect   = geom.rect((ui.screen.w - p.w) / 2.0, (ui.screen.h - p.h) / 3.0, p.w, p.h);
+        val v:   *Visibility = visibility(ui, i);
+        val win: window.Win  = window.begin(ui, p.title, window.Window{rect: r, open: ?v.open});
+        if (win.open) {
+            sc.body = scroll.begin_scroll(ui, "#body", layout.fill());
             p.page(ui, sc);
+            scroll.end_scroll(ui, sc.body);
             drawn[i] = true;
         }
-        bw.end_window(ui, wa);
+        window.end(ui, win);
         i = i + 1;
     }
     a.tool_seen = a.tool;
